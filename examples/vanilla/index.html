@@ -43,8 +43,8 @@
     <passkey-auth
       id="register"
       mode="register"
-      challenge-url="/api/webauthn/challenge"
-      verify-url="/api/webauthn/verify"
+      challenge-url="http://localhost:8787/api/webauthn/challenge"
+      verify-url="http://localhost:8787/api/webauthn/verify"
     ></passkey-auth>
 
     <button id="reg-btn">Create passkey</button>
@@ -61,8 +61,8 @@
     <passkey-auth
       id="login"
       mode="authenticate"
-      challenge-url="/api/webauthn/challenge"
-      verify-url="/api/webauthn/verify"
+      challenge-url="http://localhost:8787/api/webauthn/challenge"
+      verify-url="http://localhost:8787/api/webauthn/verify"
     ></passkey-auth>
 
     <button id="login-btn">Sign in</button>

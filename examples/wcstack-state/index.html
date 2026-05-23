@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="ja">
+<html lang="en">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
@@ -93,17 +93,39 @@
     }
   </style>
 
-  <!-- Both components self-register via their /auto entry. @wcstack/state is on
-       a CDN; @csbc-dev/webauthn isn't published yet, so this server serves its
-       build under /vendor/webauthn/. Module scripts run in document order, so
-       <passkey-auth> is defined before @wcstack/state scans the DOM. -->
+  <!-- DEMO session shim. The page (this delivery server) and the RP server are
+       different origins, so the Shell's credentialed cross-origin fetch needs a
+       session id the RP can read. We attach a stable per-tab `x-session-id`
+       header (the RP's resolveSessionId reads it). Real apps use an httpOnly
+       SameSite cookie + CSRF token instead. -->
+  <script>
+    (function () {
+      var SID = localStorage.getItem("demo-sid") || crypto.randomUUID();
+      localStorage.setItem("demo-sid", SID);
+      var nativeFetch = window.fetch.bind(window);
+      window.fetch = function (input, init) {
+        init = init || {};
+        var headers = new Headers(init.headers || {});
+        headers.set("x-session-id", SID);
+        return nativeFetch(input, Object.assign({}, init, { headers: headers }));
+      };
+    })();
+  </script>
+
+  <!-- Both components self-register via their /auto entry. Module scripts run in
+       document order, so <passkey-auth> is defined before @wcstack/state scans
+       the DOM. @wcstack/state loads from a CDN; @csbc-dev/webauthn isn't on npm
+       yet, so the shared server serves its build under /vendor/webauthn/ — once
+       published, swap this for: https://esm.run/@csbc-dev/webauthn/auto -->
   <script type="module" src="/vendor/webauthn/auto.js"></script>
   <script type="module" src="https://esm.run/@wcstack/state/auto"></script>
 </head>
 <body>
   <wcs-state>
     <script type="module">
-      const demoConfig = __DEMO_CONFIG__;
+      // RP server (../rp-server). The page calls it directly (cross-origin + CORS).
+      const RP_URL = "http://localhost:8787";
+      const demoConfig = { ready: true, rpId: "localhost", rpName: "passkey-auth examples", rpUrl: RP_URL };
 
       const STATUS_LABELS = {
         idle: "Idle",
@@ -164,25 +186,28 @@
     </script>
   </wcs-state>
 
-  <!-- data-wcs-bound <passkey-auth> elements (challenge/verify are proxied to
-       the shared backend by server.mjs):
+  <!-- data-wcs-bound <passkey-auth> elements. challenge-url/verify-url are the
+       absolute RP server URLs (cross-origin). Bindings:
          inputs  (state -> element): userId / userName / userDisplayName
          outputs (element -> state): status / credentialId / user / error
          command (start ceremony)  : command.start, fired by register()/login() -->
   <passkey-auth mode="register"
-    challenge-url="/api/webauthn/challenge" verify-url="/api/webauthn/verify"
+    challenge-url="http://localhost:8787/api/webauthn/challenge"
+    verify-url="http://localhost:8787/api/webauthn/verify"
     data-wcs="userId: regId; userName: regName; userDisplayName: regDisplay; status: regStatus; credentialId: regCredId; error: regError; command.start: $command.doRegister"></passkey-auth>
   <passkey-auth mode="authenticate"
-    challenge-url="/api/webauthn/challenge" verify-url="/api/webauthn/verify"
+    challenge-url="http://localhost:8787/api/webauthn/challenge"
+    verify-url="http://localhost:8787/api/webauthn/verify"
     data-wcs="userId: loginId; status: loginStatus; user: loginUser; error: loginError; command.start: $command.doLogin"></passkey-auth>
 
   <main>
     <section class="hero">
       <span class="eyebrow">Local Demo</span>
-      <h1>state と webauthn で作る<br>パスキー認証</h1>
+      <h1>Passkeys, built with<br>state + webauthn</h1>
       <p class="lead">
-        <code>&lt;passkey-auth&gt;</code> の reactive な状態を <code>&lt;wcs-state&gt;</code> にバインドし、
-        パスキーの登録とサインインを宣言的な <code>data-wcs</code> だけで UI に反映しています。手書きアダプタはありません。
+        Binds <code>&lt;passkey-auth&gt;</code>'s reactive state into
+        <code>&lt;wcs-state&gt;</code>, driving passkey registration and sign-in
+        through declarative <code>data-wcs</code> attributes alone. No hand-written adapter.
       </p>
       <div class="status">
         <span class="dot" data-wcs="class.live: signedIn"></span>
@@ -194,8 +219,8 @@
       <!-- Register -->
       <section class="panel stack">
         <div>
-          <h2>パスキーを登録</h2>
-          <p class="lead"><code>userId</code> / <code>userName</code> / <code>userDisplayName</code> は state→要素の input バインドです。</p>
+          <h2>Register a passkey</h2>
+          <p class="lead"><code>userId</code> / <code>userName</code> / <code>userDisplayName</code> are state→element input bindings.</p>
         </div>
 
         <div class="fields">
@@ -236,8 +261,8 @@
       <!-- Authenticate -->
       <section class="panel stack">
         <div>
-          <h2>サインイン</h2>
-          <p class="lead">User ID は任意。空のままなら usernameless（discoverable credential）でサインインします。</p>
+          <h2>Sign in</h2>
+          <p class="lead">User ID is optional — leave it blank to sign in usernameless (discoverable credential).</p>
         </div>
 
         <div class="fields">
@@ -279,14 +304,14 @@
       <div class="meta">
         <div class="meta-card"><strong>RP ID</strong><span data-wcs="textContent: demoConfig.rpId"></span></div>
         <div class="meta-card"><strong>RP Name</strong><span data-wcs="textContent: demoConfig.rpName"></span></div>
-        <div class="meta-card"><strong>Origin</strong><span data-wcs="textContent: demoConfig.origin"></span></div>
+        <div class="meta-card"><strong>RP Server</strong><span data-wcs="textContent: demoConfig.rpUrl"></span></div>
         <div class="meta-card"><strong>Verifier</strong><span>@simplewebauthn/server</span></div>
       </div>
       <div class="callout" style="margin-top: 14px;">
-        <strong>How it works:</strong> <code>@wcstack/state</code> が
-        <code>&lt;passkey-auth&gt;</code> の <code>wcBindable</code> スキーマを読み、出力
-        (<code>status</code> / <code>credentialId</code> / <code>user</code> / <code>error</code>)・入力
-        (<code>userId</code> ほか)・<code>start</code> コマンドを <code>data-wcs</code> だけで束ねています。
+        <strong>How it works:</strong> <code>@wcstack/state</code> reads
+        <code>&lt;passkey-auth&gt;</code>'s <code>wcBindable</code> schema and wires its outputs
+        (<code>status</code> / <code>credentialId</code> / <code>user</code> / <code>error</code>), inputs
+        (<code>userId</code>, etc.), and the <code>start</code> command through <code>data-wcs</code> alone.
       </div>
     </section>
   </main>

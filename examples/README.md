@@ -4,20 +4,37 @@ Four front-end demos of the `<passkey-auth>` element. Each shows the same
 reactive surface (`status` / `credentialId` / `user` / `error`) and the
 `start()` command bound a different way:
 
-| Example | Port | Binding | Setup |
-|---|---|---|---|
-| [`vanilla/`](./vanilla) | 5173 | [`@wc-bindable/core`](https://www.npmjs.com/package/@wc-bindable/core) `bind()` | Vite + shared `server/` |
-| [`react/`](./react) | 5174 | [`@wc-bindable/react`](https://www.npmjs.com/package/@wc-bindable/react) `useWcBindable` hook | Vite + shared `server/` |
-| [`vue/`](./vue) | 5175 | [`@wc-bindable/vue`](https://www.npmjs.com/package/@wc-bindable/vue) `useWcBindable` composable | Vite + shared `server/` |
-| [`wcstack-state/`](./wcstack-state) | 3100 | Declarative `data-wcs` via [`@wcstack/state`](https://www.npmjs.com/package/@wcstack/state) | No bundler, **no `package.json`** — depless `server.mjs`, CDN + `/auto` |
-| [`server/`](./server) | 8787 | Shared Core: `WebAuthnCore` + `SimpleWebAuthnVerifier` + the two Fetch handlers | — |
+> The rules these examples follow are written down in
+> [CONVENTIONS.md](./CONVENTIONS.md) — read it before adding or changing one.
 
-`vanilla` / `react` / `vue` are Vite apps that use an off-the-shelf
-[wc-bindable](https://github.com/wc-bindable-protocol/wc-bindable-protocol)
-adapter (no hand-written glue). `wcstack-state` is built like wcstack's own
-`state-auth0` / `state-ai` examples — a plain HTML page + a dependency-free
-`server.mjs`, components loaded via `/auto` (CDN for `@wcstack/state`). All four
-front-ends use the shared `server/` backend.
+| Example | Port | Binding | Build |
+|---|---|---|---|
+| [`vanilla/`](./vanilla) | 5173 | [`@wc-bindable/core`](https://www.npmjs.com/package/@wc-bindable/core) `bind()` | `vite build` |
+| [`react/`](./react) | 5174 | [`@wc-bindable/react`](https://www.npmjs.com/package/@wc-bindable/react) `useWcBindable` hook | `vite build` |
+| [`vue/`](./vue) | 5175 | [`@wc-bindable/vue`](https://www.npmjs.com/package/@wc-bindable/vue) `useWcBindable` composable | `vite build` |
+| [`wcstack-state/`](./wcstack-state) | 3100 | Declarative `data-wcs` via [`@wcstack/state`](https://www.npmjs.com/package/@wcstack/state) | none (plain HTML) |
+
+Two servers run everything:
+
+| Server | Port(s) | Role |
+|---|---|---|
+| [`rp-server/`](./rp-server) | 8787 | The **RP server** (shared): `WebAuthnCore` + `SimpleWebAuthnVerifier` + the two Fetch handlers |
+| [`server/`](./server) | 5173 / 5174 / 5175 / 3100 | One **static delivery server** that serves every front-end (and injects `wcstack-state`'s config) |
+
+The architecture matches wcstack's `state-auth0`: one **RP server**
+([`rp-server/`](./rp-server)) does all the WebAuthn work (challenge / verify /
+store), and a single static [`server/`](./server) delivers the front-ends. The
+browser talks to the RP **directly** (cross-origin + CORS) — the same way
+state-auth0's browser talks to the Auth0 cloud directly. No front-end embeds RP
+logic, and nothing proxies `/api`.
+
+- `vanilla` / `react` / `vue` build with Vite (`vite build`); [`server/`](./server)
+  serves their `dist/`. They use an off-the-shelf
+  [wc-bindable](https://github.com/wc-bindable-protocol/wc-bindable-protocol)
+  adapter (no hand-written glue).
+- `wcstack-state` needs no build: a plain HTML page (components loaded via
+  `/auto`, CDN for `@wcstack/state`) that `server/` serves with config injection.
+  See its [README](./wcstack-state/README.md).
 
 This is CSBC **Case C**: every decision (challenge issuance/verification,
 credential storage, user resolution) lives server-side in `WebAuthnCore`; the
@@ -43,10 +60,10 @@ npm install
 npm run build
 ```
 
-## 2. Start the shared backend
+## 2. Start the RP server
 
 ```bash
-cd examples/server
+cd examples/rp-server
 npm install
 npm start       # http://localhost:8787
 ```
@@ -54,50 +71,57 @@ npm start       # http://localhost:8787
 Leave it running. It installs `@simplewebauthn/server@^11` (the version
 `SimpleWebAuthnVerifier` is built against) for real signature verification.
 
-## 3. Start one (or more) Vite front-ends
+## 3. Build the Vite front-ends
 
-In a second terminal:
+`wcstack-state` needs no build. For the other three:
 
 ```bash
-cd examples/react      # or vanilla / vue
+cd examples/vanilla    # then react, then vue
 npm install
-npm run dev            # opens on its fixed port (see table)
+npm run build          # produces dist/
 ```
 
-Open the printed URL, fill in the register form, and click **Create passkey** —
-your authenticator prompts, the credential is verified and stored server-side.
-Then try **Sign in**. Leave the login User ID blank to exercise the
+## 4. Start the static delivery server
+
+One process serves all four front-ends (on the ports in the table):
+
+```bash
+cd examples/server
+npm start              # serves vanilla:5173 react:5174 vue:5175 wcstack-state:3100
+```
+
+Open any of the printed URLs, fill in the register form, and click **Create
+passkey** — your authenticator prompts, the credential is verified and stored on
+the RP. Then try **Sign in**; leave the login User ID blank to exercise the
 usernameless / discoverable-credential flow.
 
-### …or the `wcstack-state` demo
+> During development you can also run a single Vite example with `npm run dev`
+> (hot reload) instead of building — it hits the same RP via CORS on its dev port.
 
-No `npm install` — just point it at the running shared backend:
-
-```bash
-cd examples/wcstack-state
-node server.mjs        # http://localhost:3100
-```
-
-> **Ports are fixed on purpose** (`strictPort`). The browser stamps each
-> request's WebAuthn origin with the page's origin (the Vite port), and the
-> backend verifier only accepts origins in its `ALLOWED_ORIGINS` list
-> (`5173`–`5176`). A non-fixed port would silently break verification, so a
-> collision fails loudly instead.
+> **Ports are fixed on purpose.** The browser stamps each request's WebAuthn
+> origin with the page's origin, and the RP only accepts origins in its
+> `ALLOWED_ORIGINS` list (`5173`/`5174`/`5175`/`3100`). A non-fixed port would
+> silently break verification.
 >
-> **If a default port is already in use**, change the example's `vite.config.js`
-> port and tell the backend about the new origin via the `EXTRA_ORIGINS` env:
+> **If a port is already in use**, change it for the delivery server
+> (`VANILLA_PORT` / `REACT_PORT` / `VUE_PORT` / `WCSTACK_PORT` env) and add the
+> new origin to the RP via `EXTRA_ORIGINS`:
 >
 > ```bash
-> # example: run the vue demo on 6175 instead of 5175
-> #   vue/vite.config.js -> server.port: 6175
-> EXTRA_ORIGINS=http://localhost:6175 npm start   # in examples/server
+> # terminal A:
+> EXTRA_ORIGINS=http://localhost:6175 npm start            # in examples/rp-server
+> # terminal B:
+> VUE_PORT=6175 npm start                                   # in examples/server
 > ```
 
-## How requests reach the backend
+## How requests reach the RP
 
-Each Vite dev server proxies `/api/*` to `http://localhost:8787`, so the
-browser sees same-origin requests. That keeps the Shell's credentialed fetch
-(`credentials: "include"`) and the WebAuthn origin check straightforward.
+Every front-end is a different origin from the RP (`:8787`), so the browser
+calls the RP **directly, cross-origin**. The RP sets CORS headers
+(`Access-Control-Allow-Origin` reflected for allowed origins, `…-Credentials: true`,
+`…-Headers: content-type, x-session-id`) and answers the preflight. The Shell's
+`challenge-url` / `verify-url` are absolute (they point at `:8787`), and a tiny
+`x-session-id` shim travels with each request.
 
 ## Demo shortcuts (do NOT copy to production)
 

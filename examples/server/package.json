@@ -3,13 +3,9 @@
   "private": true,
   "version": "0.0.0",
   "type": "module",
-  "description": "Shared WebAuthn backend (challenge + verify) for the @csbc-dev/webauthn examples.",
+  "description": "Shared static delivery server for all @csbc-dev/webauthn front-end demos (vanilla / react / vue / wcstack-state). Dependency-free; the RP server is ../rp-server.",
   "scripts": {
-    "start": "node --preserve-symlinks server.mjs",
-    "dev": "node --preserve-symlinks --watch server.mjs"
+    "start": "node server.js"
   },
-  "dependencies": {
-    "@csbc-dev/webauthn": "file:../..",
-    "@simplewebauthn/server": "^11.0.0"
-  }
+  "dependencies": {}
 }

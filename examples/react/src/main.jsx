@@ -6,7 +6,7 @@ import App from "./App.jsx";
 // and its `start()` command + reactive properties exist when refs resolve.
 bootstrapWebAuthn();
 
-// DEMO session shim — see ../../server/server.mjs (real apps use an httpOnly
+// DEMO session shim — see ../../rp-server/server.js (real apps use an httpOnly
 // session cookie instead of this header).
 const SID = localStorage.getItem("demo-sid") ?? crypto.randomUUID();
 localStorage.setItem("demo-sid", SID);

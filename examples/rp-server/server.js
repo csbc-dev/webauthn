@@ -40,7 +40,7 @@ const ALLOWED_ORIGINS = [
   "http://localhost:5173", // vanilla
   "http://localhost:5174", // react
   "http://localhost:5175", // vue
-  "http://localhost:3100", // wcstack-state (its standalone static server proxies /api here)
+  "http://localhost:3100", // wcstack-state (static delivery server; browser calls this RP cross-origin)
   // Extra origins from the environment, comma-separated. Handy when a default
   // port is taken and you start a demo on another port:
   //   EXTRA_ORIGINS=http://localhost:6173 npm start

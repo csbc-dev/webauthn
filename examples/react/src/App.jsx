@@ -1,9 +1,12 @@
 import { useRef, useCallback, useState } from "react";
 import { useWcBindable } from "@wc-bindable/react";
 
+// Absolute URLs to the RP server (../rp-server) — the browser calls it directly
+// (cross-origin + CORS); src/main.jsx adds the x-session-id header.
+const RP = "http://localhost:8787";
 const ENDPOINTS = {
-  "challenge-url": "/api/webauthn/challenge",
-  "verify-url": "/api/webauthn/verify",
+  "challenge-url": `${RP}/api/webauthn/challenge`,
+  "verify-url": `${RP}/api/webauthn/verify`,
 };
 
 // The reactive surface of <passkey-auth>, with the initial values the hook

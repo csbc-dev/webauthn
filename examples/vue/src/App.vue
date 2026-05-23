@@ -38,8 +38,8 @@ const loginBusy = computed(() => !idle(login.status));
       <passkey-auth
         ref="regEl"
         mode="register"
-        challenge-url="/api/webauthn/challenge"
-        verify-url="/api/webauthn/verify"
+        challenge-url="http://localhost:8787/api/webauthn/challenge"
+        verify-url="http://localhost:8787/api/webauthn/verify"
         :user-id="regForm.id"
         :user-name="regForm.name"
         :user-display-name="regForm.display"
@@ -62,8 +62,8 @@ const loginBusy = computed(() => !idle(login.status));
       <passkey-auth
         ref="loginEl"
         mode="authenticate"
-        challenge-url="/api/webauthn/challenge"
-        verify-url="/api/webauthn/verify"
+        challenge-url="http://localhost:8787/api/webauthn/challenge"
+        verify-url="http://localhost:8787/api/webauthn/verify"
         :user-id="loginId || null"
       ></passkey-auth>
 

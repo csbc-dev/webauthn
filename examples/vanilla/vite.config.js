@@ -1,15 +1,10 @@
 import { defineConfig } from "vite";
 
-// All four demos share one backend on :8787. The dev server proxies /api to
-// it so the browser sees same-origin requests — that keeps the credentialed
-// fetch (the Shell uses credentials: "include") and the WebAuthn origin check
-// simple. The fixed port matches ALLOWED_ORIGINS in ../server/server.mjs.
+// The browser talks to the RP server (../rp-server, :8787) directly via CORS —
+// the <passkey-auth> challenge-url/verify-url are absolute (see index.html) and
+// a session shim adds x-session-id (see src/main.js). So there's no dev proxy;
+// the same setup works in `npm run dev` and via the shared static server (../server).
+// The port must be in the RP's ALLOWED_ORIGINS (rp-server/server.js).
 export default defineConfig({
-  server: {
-    port: 5173,
-    strictPort: true,
-    proxy: {
-      "/api": { target: "http://localhost:8787", changeOrigin: true },
-    },
-  },
+  server: { port: 5173, strictPort: true },
 });

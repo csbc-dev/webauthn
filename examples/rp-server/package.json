@@ -1,0 +1,15 @@
+{
+  "name": "@csbc-dev-examples/rp-server",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "description": "Shared WebAuthn RP server (challenge + verify + storage) for the @csbc-dev/webauthn examples.",
+  "scripts": {
+    "start": "node --preserve-symlinks server.js",
+    "dev": "node --preserve-symlinks --watch server.js"
+  },
+  "dependencies": {
+    "@csbc-dev/webauthn": "file:../..",
+    "@simplewebauthn/server": "^11.0.0"
+  }
+}

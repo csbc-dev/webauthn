@@ -6,8 +6,7 @@
   "description": "React example for @csbc-dev/webauthn (<passkey-auth>).",
   "scripts": {
     "dev": "vite",
-    "build": "vite build",
-    "preview": "vite preview"
+    "build": "vite build"
   },
   "dependencies": {
     "@csbc-dev/webauthn": "file:../..",
