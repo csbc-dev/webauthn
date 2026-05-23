@@ -1,6 +1,6 @@
 {
   "name": "@csbc-dev/webauthn",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Declarative WebAuthn / Passkeys component for Web Components. Server-side challenge + verification, browser-native credentials.create()/.get(), via wc-bindable-protocol.",
   "type": "module",
   "main": "dist/index.js",
