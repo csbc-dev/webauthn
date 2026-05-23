@@ -1,0 +1,294 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>wcstack: state + webauthn (passkey) demo</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --bg: #f3efe6;
+      --panel: rgba(255, 250, 242, 0.92);
+      --ink: #1c1917;
+      --muted: #6b6158;
+      --line: rgba(117, 98, 74, 0.18);
+      --brand: #0f766e;
+      --brand-strong: #115e59;
+      --accent: #b45309;
+      --danger: #b91c1c;
+      --shadow: 0 24px 60px rgba(28, 25, 23, 0.12);
+    }
+
+    * { box-sizing: border-box; }
+
+    body {
+      margin: 0;
+      min-height: 100vh;
+      font-family: "Segoe UI", "Hiragino Sans", sans-serif;
+      color: var(--ink);
+      background:
+        radial-gradient(circle at top left, rgba(15, 118, 110, 0.16), transparent 28%),
+        radial-gradient(circle at top right, rgba(180, 83, 9, 0.14), transparent 24%),
+        linear-gradient(180deg, #fbf8f2 0%, var(--bg) 100%);
+    }
+
+    main { width: min(1040px, calc(100vw - 32px)); margin: 0 auto; padding: 40px 0 64px; }
+
+    .hero { display: grid; gap: 14px; padding: 12px 0 28px; }
+    .eyebrow { color: var(--accent); font-size: 0.78rem; font-weight: 700; letter-spacing: 0.14em; text-transform: uppercase; }
+    h1 { margin: 0; font-size: clamp(2.1rem, 4.8vw, 4rem); line-height: 1.02; letter-spacing: -0.04em; }
+    .lead { max-width: 760px; margin: 0; color: var(--muted); font-size: 1.02rem; line-height: 1.7; }
+
+    .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; }
+    .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 24px; box-shadow: var(--shadow); backdrop-filter: blur(14px); padding: 24px; }
+    .panel h2, .panel h3 { margin: 0 0 14px; font-size: 1.1rem; }
+    .stack { display: grid; gap: 18px; }
+
+    .fields { display: grid; gap: 12px; }
+    .input-field { display: grid; gap: 6px; }
+    .input-field label { font-size: 0.74rem; font-weight: 700; color: var(--muted); text-transform: uppercase; letter-spacing: 0.08em; }
+    .input-field input {
+      padding: 11px 13px; border-radius: 14px; border: 1px solid var(--line);
+      background: rgba(255, 255, 255, 0.7); font: inherit; color: var(--ink); outline: none;
+      transition: border-color 0.18s;
+    }
+    .input-field input:focus { border-color: var(--brand); }
+    .input-field input:disabled { opacity: 0.6; }
+
+    .meta { display: grid; gap: 10px; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .meta-card { border: 1px solid var(--line); border-radius: 18px; padding: 14px; background: rgba(255, 255, 255, 0.58); }
+    .meta-card strong { display: block; font-size: 0.74rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.08em; margin-bottom: 7px; }
+    .meta-card span { display: block; font-size: 0.98rem; word-break: break-word; }
+
+    .auth-actions { display: flex; flex-wrap: wrap; gap: 12px; }
+    button {
+      appearance: none; border: 0; border-radius: 999px; padding: 12px 18px;
+      font: inherit; cursor: pointer; transition: transform 0.18s ease, opacity 0.18s ease, background 0.18s ease;
+    }
+    button:hover:not(:disabled) { transform: translateY(-1px); }
+    button:disabled { opacity: 0.55; cursor: wait; transform: none; }
+    .primary { background: var(--brand); color: #fff; }
+
+    .status { display: inline-flex; align-items: center; gap: 10px; border-radius: 999px; padding: 10px 14px; background: rgba(255, 255, 255, 0.72); border: 1px solid var(--line); color: var(--muted); font-size: 0.94rem; }
+    .dot { width: 10px; height: 10px; border-radius: 50%; background: #d97706; box-shadow: 0 0 0 6px rgba(217, 119, 6, 0.12); }
+    .dot.live { background: #16a34a; box-shadow: 0 0 0 6px rgba(22, 163, 74, 0.12); }
+
+    .callout { border-radius: 18px; padding: 16px 18px; border: 1px solid var(--line); background: rgba(255, 255, 255, 0.62); color: var(--muted); line-height: 1.7; }
+    .callout strong { color: var(--ink); }
+    .error { border-color: rgba(185, 28, 28, 0.22); background: rgba(254, 242, 242, 0.92); color: var(--danger); }
+
+    .pill { display: inline-block; padding: 8px 12px; border-radius: 999px; background: rgba(15, 118, 110, 0.12); color: var(--brand-strong); font-size: 0.9rem; font-weight: 700; word-break: break-all; }
+
+    .profile-header { display: flex; gap: 14px; align-items: center; }
+    .avatar { width: 56px; height: 56px; border-radius: 18px; display: grid; place-items: center; background: linear-gradient(135deg, rgba(15, 118, 110, 0.16), rgba(180, 83, 9, 0.18)); font-size: 1.4rem; font-weight: 700; }
+    .profile-header h3, .profile-header p { margin: 0; }
+    .profile-header p { color: var(--muted); margin-top: 3px; }
+
+    code { font-family: Consolas, "Courier New", monospace; }
+
+    @media (max-width: 860px) {
+      .grid { grid-template-columns: 1fr; }
+      .meta { grid-template-columns: 1fr; }
+      main { width: min(100vw - 20px, 1040px); padding-top: 24px; }
+    }
+  </style>
+
+  <!-- Both components self-register via their /auto entry. @wcstack/state is on
+       a CDN; @csbc-dev/webauthn isn't published yet, so this server serves its
+       build under /vendor/webauthn/. Module scripts run in document order, so
+       <passkey-auth> is defined before @wcstack/state scans the DOM. -->
+  <script type="module" src="/vendor/webauthn/auto.js"></script>
+  <script type="module" src="https://esm.run/@wcstack/state/auto"></script>
+</head>
+<body>
+  <wcs-state>
+    <script type="module">
+      const demoConfig = __DEMO_CONFIG__;
+
+      const STATUS_LABELS = {
+        idle: "Idle",
+        challenging: "Requesting challenge…",
+        creating: "Creating credential…",
+        asserting: "Awaiting authenticator…",
+        verifying: "Verifying…",
+        completed: "Done",
+        error: "Error",
+      };
+      const busy = (s) => !["idle", "completed", "error"].includes(s);
+
+      export default {
+        demoConfig,
+        // Channels bound to each element's `start` command. The click handlers
+        // fire them; the ceremony then runs inside <passkey-auth>.
+        $commandTokens: ["doRegister", "doLogin"],
+
+        // Register — inputs (state -> element)
+        regId: "alice",
+        regName: "alice@example.com",
+        regDisplay: "Alice",
+        // Register — outputs (element -> state)
+        regStatus: "idle",
+        regCredId: "",
+        regError: null,
+
+        // Login
+        loginId: "",
+        loginStatus: "idle",
+        loginUser: null,
+        loginError: null,
+
+        get signedIn() { return this.loginStatus === "completed" && !!this.loginUser; },
+        get authStatusLabel() {
+          return this.signedIn ? `Signed in as ${this.loginUser.displayName}` : "Not signed in";
+        },
+        get avatarInitial() {
+          const s = this.loginUser?.displayName || this.loginUser?.id || "?";
+          return s.slice(0, 1).toUpperCase();
+        },
+
+        get regBusy() { return busy(this.regStatus); },
+        get regStatusLabel() { return STATUS_LABELS[this.regStatus] ?? this.regStatus; },
+        get regDone() { return this.regStatus === "completed" && !!this.regCredId; },
+        get regCredShort() { return this.regCredId ? `${this.regCredId.slice(0, 28)}…` : ""; },
+        get regErrorMsg() { return this.regError ? this.regError.message || String(this.regError) : ""; },
+
+        get loginBusy() { return busy(this.loginStatus); },
+        get loginStatusLabel() { return STATUS_LABELS[this.loginStatus] ?? this.loginStatus; },
+        get loginUserName() { return this.loginUser ? this.loginUser.displayName : ""; },
+        get loginUserSub() { return this.loginUser ? this.loginUser.id : ""; },
+        get loginErrorMsg() { return this.loginError ? this.loginError.message || String(this.loginError) : ""; },
+
+        register() { this.$command.doRegister.emit(); },
+        login() { this.$command.doLogin.emit(); },
+      };
+    </script>
+  </wcs-state>
+
+  <!-- data-wcs-bound <passkey-auth> elements (challenge/verify are proxied to
+       the shared backend by server.mjs):
+         inputs  (state -> element): userId / userName / userDisplayName
+         outputs (element -> state): status / credentialId / user / error
+         command (start ceremony)  : command.start, fired by register()/login() -->
+  <passkey-auth mode="register"
+    challenge-url="/api/webauthn/challenge" verify-url="/api/webauthn/verify"
+    data-wcs="userId: regId; userName: regName; userDisplayName: regDisplay; status: regStatus; credentialId: regCredId; error: regError; command.start: $command.doRegister"></passkey-auth>
+  <passkey-auth mode="authenticate"
+    challenge-url="/api/webauthn/challenge" verify-url="/api/webauthn/verify"
+    data-wcs="userId: loginId; status: loginStatus; user: loginUser; error: loginError; command.start: $command.doLogin"></passkey-auth>
+
+  <main>
+    <section class="hero">
+      <span class="eyebrow">Local Demo</span>
+      <h1>state と webauthn で作る<br>パスキー認証</h1>
+      <p class="lead">
+        <code>&lt;passkey-auth&gt;</code> の reactive な状態を <code>&lt;wcs-state&gt;</code> にバインドし、
+        パスキーの登録とサインインを宣言的な <code>data-wcs</code> だけで UI に反映しています。手書きアダプタはありません。
+      </p>
+      <div class="status">
+        <span class="dot" data-wcs="class.live: signedIn"></span>
+        <span data-wcs="textContent: authStatusLabel"></span>
+      </div>
+    </section>
+
+    <div class="grid">
+      <!-- Register -->
+      <section class="panel stack">
+        <div>
+          <h2>パスキーを登録</h2>
+          <p class="lead"><code>userId</code> / <code>userName</code> / <code>userDisplayName</code> は state→要素の input バインドです。</p>
+        </div>
+
+        <div class="fields">
+          <div class="input-field">
+            <label>User ID</label>
+            <input data-wcs="value: regId; disabled: regBusy">
+          </div>
+          <div class="input-field">
+            <label>Username</label>
+            <input data-wcs="value: regName; disabled: regBusy">
+          </div>
+          <div class="input-field">
+            <label>Display name</label>
+            <input data-wcs="value: regDisplay; disabled: regBusy">
+          </div>
+        </div>
+
+        <div class="auth-actions">
+          <button class="primary" data-wcs="onclick: register; disabled: regBusy">Create passkey</button>
+        </div>
+
+        <div class="status">
+          <span class="dot" data-wcs="class.live: regDone"></span>
+          <span data-wcs="textContent: regStatusLabel"></span>
+        </div>
+
+        <template data-wcs="if: regDone">
+          <div class="pill" data-wcs="textContent: regCredShort"></div>
+        </template>
+        <template data-wcs="if: regErrorMsg">
+          <div class="callout error">
+            <strong>Registration Error</strong><br>
+            <span data-wcs="textContent: regErrorMsg"></span>
+          </div>
+        </template>
+      </section>
+
+      <!-- Authenticate -->
+      <section class="panel stack">
+        <div>
+          <h2>サインイン</h2>
+          <p class="lead">User ID は任意。空のままなら usernameless（discoverable credential）でサインインします。</p>
+        </div>
+
+        <div class="fields">
+          <div class="input-field">
+            <label>User ID (optional)</label>
+            <input data-wcs="value: loginId; disabled: loginBusy" placeholder="alice">
+          </div>
+        </div>
+
+        <div class="auth-actions">
+          <button class="primary" data-wcs="onclick: login; disabled: loginBusy">Sign in</button>
+        </div>
+
+        <div class="status">
+          <span class="dot" data-wcs="class.live: signedIn"></span>
+          <span data-wcs="textContent: loginStatusLabel"></span>
+        </div>
+
+        <template data-wcs="if: signedIn">
+          <div class="profile-header">
+            <div class="avatar" data-wcs="textContent: avatarInitial"></div>
+            <div>
+              <h3 data-wcs="textContent: loginUserName"></h3>
+              <p data-wcs="textContent: loginUserSub"></p>
+            </div>
+          </div>
+        </template>
+        <template data-wcs="if: loginErrorMsg">
+          <div class="callout error">
+            <strong>Sign-in Error</strong><br>
+            <span data-wcs="textContent: loginErrorMsg"></span>
+          </div>
+        </template>
+      </section>
+    </div>
+
+    <section class="panel" style="margin-top: 18px;">
+      <h3>Relying Party</h3>
+      <div class="meta">
+        <div class="meta-card"><strong>RP ID</strong><span data-wcs="textContent: demoConfig.rpId"></span></div>
+        <div class="meta-card"><strong>RP Name</strong><span data-wcs="textContent: demoConfig.rpName"></span></div>
+        <div class="meta-card"><strong>Origin</strong><span data-wcs="textContent: demoConfig.origin"></span></div>
+        <div class="meta-card"><strong>Verifier</strong><span>@simplewebauthn/server</span></div>
+      </div>
+      <div class="callout" style="margin-top: 14px;">
+        <strong>How it works:</strong> <code>@wcstack/state</code> が
+        <code>&lt;passkey-auth&gt;</code> の <code>wcBindable</code> スキーマを読み、出力
+        (<code>status</code> / <code>credentialId</code> / <code>user</code> / <code>error</code>)・入力
+        (<code>userId</code> ほか)・<code>start</code> コマンドを <code>data-wcs</code> だけで束ねています。
+      </div>
+    </section>
+  </main>
+</body>
+</html>

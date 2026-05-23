@@ -1,0 +1,15 @@
+{
+  "name": "@csbc-dev-examples/server",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "description": "Shared WebAuthn backend (challenge + verify) for the @csbc-dev/webauthn examples.",
+  "scripts": {
+    "start": "node --preserve-symlinks server.mjs",
+    "dev": "node --preserve-symlinks --watch server.mjs"
+  },
+  "dependencies": {
+    "@csbc-dev/webauthn": "file:../..",
+    "@simplewebauthn/server": "^11.0.0"
+  }
+}

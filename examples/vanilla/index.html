@@ -1,0 +1,75 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>passkey-auth × Vanilla JS</title>
+  <style>
+    :root { color-scheme: light dark; }
+    body { font-family: system-ui, sans-serif; max-width: 640px; margin: 2rem auto; padding: 0 1rem; line-height: 1.5; }
+    h1 { font-size: 1.4rem; } h2 { font-size: 1.05rem; margin: 0 0 .75rem; }
+    .card { border: 1px solid #8884; border-radius: 10px; padding: 1.25rem; margin-bottom: 1.5rem; }
+    label { display: block; font-size: .8rem; opacity: .75; margin: .5rem 0 .15rem; }
+    input { width: 100%; padding: .5rem; border: 1px solid #8886; border-radius: 6px; font: inherit; box-sizing: border-box; }
+    button { margin-top: 1rem; padding: .55rem 1.2rem; border: 0; border-radius: 6px; background: #4f46e5; color: #fff; font: inherit; cursor: pointer; }
+    button:disabled { opacity: .5; cursor: progress; }
+    .status { margin-top: 1rem; font-size: .9rem; }
+    .badge { font-family: ui-monospace, monospace; padding: .1rem .45rem; border-radius: 4px; background: #8882; }
+    .ok { color: #16a34a; } .err { color: #dc2626; word-break: break-word; }
+    code { font-family: ui-monospace, monospace; }
+  </style>
+</head>
+<body>
+  <h1>🔑 passkey-auth × Vanilla JS</h1>
+  <p>
+    No framework, no adapter — just <code>addEventListener</code> on the
+    <code>&lt;passkey-auth&gt;</code> element's reactive events. This is the raw
+    wc-bindable protocol every other example wraps.
+  </p>
+
+  <!-- Register -->
+  <section class="card">
+    <h2>Register a passkey</h2>
+    <label for="reg-id">User ID</label>
+    <input id="reg-id" value="alice" />
+    <label for="reg-name">Username</label>
+    <input id="reg-name" value="alice@example.com" />
+    <label for="reg-display">Display name</label>
+    <input id="reg-display" value="Alice" />
+
+    <!-- The Shell. Headless (display:none). Inputs that must stay
+         server-authoritative (rp-id, user-verification, attestation) are
+         deliberately NOT attributes — they live on the Core. -->
+    <passkey-auth
+      id="register"
+      mode="register"
+      challenge-url="/api/webauthn/challenge"
+      verify-url="/api/webauthn/verify"
+    ></passkey-auth>
+
+    <button id="reg-btn">Create passkey</button>
+    <p class="status">status: <span class="badge" id="reg-status">idle</span></p>
+    <p class="status" id="reg-out"></p>
+  </section>
+
+  <!-- Authenticate -->
+  <section class="card">
+    <h2>Sign in with a passkey</h2>
+    <label for="login-id">User ID (optional — leave blank for usernameless)</label>
+    <input id="login-id" placeholder="alice" />
+
+    <passkey-auth
+      id="login"
+      mode="authenticate"
+      challenge-url="/api/webauthn/challenge"
+      verify-url="/api/webauthn/verify"
+    ></passkey-auth>
+
+    <button id="login-btn">Sign in</button>
+    <p class="status">status: <span class="badge" id="login-status">idle</span></p>
+    <p class="status" id="login-out"></p>
+  </section>
+
+  <script type="module" src="/src/main.js"></script>
+</body>
+</html>
