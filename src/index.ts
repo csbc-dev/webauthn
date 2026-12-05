@@ -8,6 +8,7 @@ export type {
   IWritableConfig, IWritableTagNames, ITagNames, IConfig,
   IWcBindable, IWcBindableProperty, IWcBindableInput, IWcBindableCommand,
   WebAuthnMode, WebAuthnStatus, WebAuthnUser, WebAuthnValues, WebAuthnShellValues,
+  WebAuthnRequestInfo, WebAuthnHeaders, WebAuthnRequestHeaders,
   UserVerificationRequirement, AttestationConveyancePreference, AuthenticatorAttachment,
   CredentialRecord, ChallengeSlot,
   IChallengeStore, ICredentialStore, IWebAuthnVerifier,

@@ -40,6 +40,26 @@ export interface IWcBindable {
 
 export type WebAuthnMode = "register" | "authenticate";
 
+/** The request `<passkey-auth>` is about to send, as a `requestHeaders` function sees it. */
+export interface WebAuthnRequestInfo {
+  /** `"challenge"` for `challenge-url`, `"verify"` for `verify-url`. */
+  readonly phase: "challenge" | "verify";
+  readonly mode: WebAuthnMode;
+  /** The endpoint as the attribute gives it, not resolved. */
+  readonly url: string;
+}
+
+/** Header names and values, all strings. */
+export type WebAuthnHeaders = Readonly<Record<string, string>>;
+
+/**
+ * Extra headers for the challenge and verify requests: an object, or a
+ * function called for each request, which must answer synchronously.
+ */
+export type WebAuthnRequestHeaders =
+  | WebAuthnHeaders
+  | ((request: WebAuthnRequestInfo) => WebAuthnHeaders | null | undefined);
+
 export type WebAuthnStatus =
   | "idle"
   | "challenging"

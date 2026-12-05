@@ -608,6 +608,238 @@ describe("<passkey-auth> shell", () => {
     });
   });
 
+  describe("request headers", () => {
+    let fetchMock: ReturnType<typeof vi.fn>;
+
+    const challengeOptions = () => ({
+      rp: { id: "example.com", name: "Example" },
+      user: { id: encode(new TextEncoder().encode("u-1")), name: "a@x", displayName: "Alice" },
+      challenge: encode(new Uint8Array([1, 2, 3])),
+      pubKeyCredParams: [{ type: "public-key", alg: -7 }],
+    });
+
+    beforeEach(() => {
+      fetchMock = vi.fn()
+        .mockResolvedValueOnce({ ok: true, json: async () => challengeOptions() })
+        .mockResolvedValueOnce({ ok: true, json: async () => ({ credentialId: "cred-1" }) });
+      globalThis.fetch = fetchMock as any;
+      stubCredentials({ create: vi.fn().mockResolvedValue(fakeAttestationCredential()), get: vi.fn() });
+    });
+
+    afterEach(() => {
+      vi.unstubAllGlobals();
+      vi.restoreAllMocks();
+      for (const name of ["XSRF-TOKEN", "OTHER-XSRF-TOKEN"]) {
+        document.cookie = `${name}=; expires=Thu, 01 Jan 1970 00:00:00 GMT`;
+      }
+      document.head.innerHTML = "";
+    });
+
+    function register(attrs: Record<string, string> = {}): WebAuthn {
+      return mkElement({
+        mode: "register",
+        "challenge-url": "/challenge",
+        "verify-url": "/verify",
+        "user-id": "u-1", "user-name": "a@x", "user-display-name": "Alice",
+        ...attrs,
+      });
+    }
+
+    /** The headers of the challenge (0) or verify (1) request. */
+    function sent(call: 0 | 1): Headers {
+      return fetchMock.mock.calls[call][1].headers;
+    }
+
+    it("is declared as an input without an attribute", () => {
+      const inputs = WebAuthn.wcBindable.inputs!;
+      expect(inputs.find((i) => i.name === "requestHeaders")).toEqual({ name: "requestHeaders" });
+      expect(WebAuthn.observedAttributes).not.toContain("request-headers");
+    });
+
+    it("adds an object to both requests, and keeps content-type for the JSON body", async () => {
+      const el = register();
+      el.requestHeaders = { "X-CSRFToken": "django", Authorization: "Bearer t", "Content-Type": "text/plain" };
+      await el.start();
+      for (const call of [0, 1] as const) {
+        expect(sent(call).get("x-csrftoken")).toBe("django");
+        expect(sent(call).get("authorization")).toBe("Bearer t");
+        expect(sent(call).get("content-type")).toBe("application/json");
+      }
+    });
+
+    it("sends the object as it was when assigned", async () => {
+      const el = register();
+      const headers: Record<string, string> = { Authorization: "Bearer 1" };
+      el.requestHeaders = headers;
+      headers.Authorization = "Bearer 2";
+      expect(Object.isFrozen(el.requestHeaders)).toBe(true);
+      await el.start();
+      expect(sent(0).get("authorization")).toBe("Bearer 1");
+    });
+
+    it("calls a function for each request, with what it is for", async () => {
+      const el = register();
+      let token = "first";
+      const supply = vi.fn(() => {
+        const headers = { "X-Token": token };
+        token = "second"; // rotated between the two requests
+        return headers;
+      });
+      el.requestHeaders = supply;
+      expect(el.requestHeaders).toBe(supply);
+      await el.start();
+      expect(supply.mock.calls).toEqual([
+        [{ phase: "challenge", mode: "register", url: "/challenge" }],
+        [{ phase: "verify", mode: "register", url: "/verify" }],
+      ]);
+      expect(sent(0).get("x-token")).toBe("first");
+      expect(sent(1).get("x-token")).toBe("second");
+    });
+
+    it.each([null, undefined])("sends nothing extra when the function gives %s, or when cleared", async (none) => {
+      const el = register();
+      el.requestHeaders = { "X-Token": "t" };
+      el.requestHeaders = null;
+      expect(el.requestHeaders).toBeNull();
+      await el.start();
+      el.requestHeaders = () => none;
+      fetchMock
+        .mockResolvedValueOnce({ ok: true, json: async () => challengeOptions() })
+        .mockResolvedValueOnce({ ok: true, json: async () => ({ credentialId: "cred-1" }) });
+      await el.start();
+      expect([...sent(0).keys()]).toEqual(["content-type"]);
+      expect([...fetchMock.mock.calls[2][1].headers.keys()]).toEqual(["content-type"]);
+    });
+
+    it.each([
+      ["a promise", () => Promise.resolve({ "X-Token": "t" }), "synchronously"],
+      ["a string", () => "X-Token: t", "synchronously"],
+      ["a value that is not a string", () => ({ "X-Token": 42 }), "must be a string"],
+      ["a value that fetch refuses", () => ({ "X-Token": "secret\nvalue" }), "fetch refuses"],
+      ["a name that fetch refuses", () => ({ "Bad Name": "secret" }), "fetch refuses"],
+    ])("fails the ceremony before any request on %s, without quoting it", async (_name, supply, message) => {
+      const el = register();
+      el.requestHeaders = supply as any;
+      await expect(el.start()).rejects.toThrow(message);
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(el.status).toBe("error");
+      expect(el.error!.message).not.toMatch(/secret|X-Token: t/);
+    });
+
+    it("fails the ceremony with the error a function throws", async () => {
+      const el = register();
+      el.requestHeaders = () => { throw new Error("no token yet"); };
+      await expect(el.start()).rejects.toThrow("no token yet");
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(el.error!.message).toBe("no token yet");
+    });
+
+    describe("CSRF header", () => {
+      beforeEach(() => {
+        vi.stubGlobal("origin", location.origin); // Not implemented by happy-dom.
+        document.head.innerHTML = '<meta name="csrf-token" content="from-meta">';
+      });
+
+      function csrf(call: 0 | 1): { csrf: string | null; xsrf: string | null } {
+        return { csrf: sent(call).get("x-csrf-token"), xsrf: sent(call).get("x-xsrf-token") };
+      }
+
+      it("comes from the cookie, decoded, on both requests, and never with the meta tag", async () => {
+        document.cookie = `XSRF-TOKEN=${encodeURIComponent("a+b/c==")}`;
+        await register().start();
+        expect(csrf(0)).toEqual({ csrf: null, xsrf: "a+b/c==" });
+        expect(csrf(1)).toEqual({ csrf: null, xsrf: "a+b/c==" });
+      });
+
+      it("is read for every request, so a token rotated meanwhile is sent", async () => {
+        document.cookie = "XSRF-TOKEN=guest";
+        const el = register();
+        el.addEventListener("passkey-auth:status-changed", (e: any) => {
+          if (e.detail === "creating") document.cookie = "XSRF-TOKEN=member";
+        });
+        await el.start();
+        expect(csrf(0).xsrf).toBe("guest");
+        expect(csrf(1).xsrf).toBe("member");
+      });
+
+      it.each([
+        ["there is no cookie", null],
+        ["the cookie is empty", "XSRF-TOKEN="],
+        ["the cookie cannot be decoded", "XSRF-TOKEN=%E0%A4%A"],
+        ["the cookie decodes to a line break", "XSRF-TOKEN=a%0Ab"],
+        ["the cookie decodes to text that is not a byte string", "XSRF-TOKEN=%E3%81%82"],
+        ["only the end of a cookie name matches", "OTHER-XSRF-TOKEN=other"],
+      ])("falls back to the meta tag when %s", async (_name, cookie) => {
+        if (cookie !== null) document.cookie = cookie;
+        await register().start();
+        expect(csrf(0)).toEqual({ csrf: "from-meta", xsrf: null });
+      });
+
+      it.each([
+        ["there is no meta tag either", ""],
+        ["the meta tag is empty", '<meta name="csrf-token" content="">'],
+        ["the meta tag holds a value that fetch refuses", '<meta name="csrf-token" content="a&#10;b">'],
+      ])("is not sent when %s", async (_name, head) => {
+        document.head.innerHTML = head;
+        await register().start();
+        expect(csrf(0)).toEqual({ csrf: null, xsrf: null });
+      });
+
+      it("is never sent to another origin", async () => {
+        document.cookie = "XSRF-TOKEN=secret";
+        await register({ "challenge-url": "https://rp.test/challenge", "verify-url": "https://rp.test/verify" }).start();
+        expect(csrf(0)).toEqual({ csrf: null, xsrf: null });
+        expect(csrf(1)).toEqual({ csrf: null, xsrf: null });
+      });
+
+      it("is not looked up for an endpoint that is not a URL", async () => {
+        const cookie = vi.spyOn(document, "cookie", "get");
+        await register({ "challenge-url": "http://[", "verify-url": "http://[" }).start().catch(() => {});
+        expect(cookie).not.toHaveBeenCalled();
+      });
+
+      it("is not looked up in a sandboxed frame, where reading cookies throws", async () => {
+        vi.stubGlobal("origin", "null");
+        const cookie = vi.spyOn(document, "cookie", "get").mockImplementation(() => {
+          throw new DOMException("sandboxed", "SecurityError");
+        });
+        await register().start();
+        expect(csrf(0)).toEqual({ csrf: null, xsrf: null });
+        expect(cookie).not.toHaveBeenCalled();
+      });
+
+      it.each(["X-CSRF-TOKEN", "x-xsrf-token"])("is left to the page when requestHeaders has %s", async (name) => {
+        document.cookie = "XSRF-TOKEN=from-cookie";
+        const el = register();
+        el.requestHeaders = { [name]: "chosen" };
+        await el.start();
+        expect(sent(0).get(name)).toBe("chosen");
+        const csrfKeys = [...sent(0).keys()].map((key) => key.toLowerCase()).filter((key) => /csrf|xsrf/.test(key));
+        expect(csrfKeys).toEqual([name.toLowerCase()]);
+      });
+    });
+
+    describe("redirects", () => {
+      it("are not followed by either request", async () => {
+        await register().start();
+        expect(fetchMock.mock.calls.map(([, init]) => init.redirect)).toEqual(["manual", "manual"]);
+      });
+
+      it.each([
+        [0, "challenge"],
+        [1, "verify"],
+      ] as const)("fail the ceremony when the %s request is redirected", async (call, phase) => {
+        const redirected = { ok: false, status: 0, type: "opaqueredirect", text: async () => "" };
+        fetchMock.mockReset();
+        if (call === 1) fetchMock.mockResolvedValueOnce({ ok: true, json: async () => challengeOptions() });
+        fetchMock.mockResolvedValueOnce(redirected);
+        const el = register();
+        await expect(el.start()).rejects.toThrow(`${phase} request was redirected; redirects are not followed`);
+        expect(el.status).toBe("error");
+      });
+    });
+  });
+
   describe("abort()", () => {
     it("cancels an in-flight ceremony via AbortSignal", async () => {
       const el = mkElement({

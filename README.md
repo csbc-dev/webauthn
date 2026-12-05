@@ -183,7 +183,7 @@ Minimum recommended defenses (enforce inside `resolveSessionId` or a preceding m
 
 - `SameSite=Strict` (or at least `Lax`) on the session cookie, plus `Secure` and `HttpOnly`.
 - Reject requests whose `Origin` header is neither the configured `origin` (passed to `WebAuthnCore`) nor same-site to the endpoint — matching the WebAuthn verifier's own origin check, but at the HTTP boundary.
-- For frameworks that issue CSRF tokens (Rails / Django / Next.js Server Actions), require and validate the token in `resolveSessionId` before returning the sessionId. Throw `HttpError(403, "csrf")` on mismatch.
+- For frameworks that issue CSRF tokens (Laravel / Rails / Django / Next.js Server Actions), require and validate the token in `resolveSessionId` before returning the sessionId. Throw `HttpError(403, "csrf")` on mismatch. The Shell sends the token of Laravel and Rails on its own, and any other through `requestHeaders`; see [Request headers and CSRF tokens](#request-headers-and-csrf-tokens).
 
 The `challenge` endpoint's default status for `resolveSessionId` throws is 401, but you can throw `HttpError(403, ...)` from the hook to surface a specific CSRF-failure status. Every WebAuthn ceremony also has an intrinsic origin check inside the verifier: `expectedOrigin` passed to `WebAuthnCore` is matched against the assertion's `clientDataJSON.origin`, so even if a CSRF bypass smuggled a request through, the authenticator signature would fail to verify — but relying on that as the only defense means the challenge slot still gets burned on every forged request, which is a DoS vector you want to close earlier.
 
@@ -229,6 +229,14 @@ bootstrapWebAuthn();  // defines <passkey-auth>
 | `user-display-name` | `register`: yes | Human-readable display name |
 | `timeout` | no | Milliseconds (default `60000`) |
 
+### Properties without an attribute
+
+| Property | Notes |
+|----------|-------|
+| `requestHeaders` | Extra headers for both requests: an object, or a function `({ phase, mode, url }) => headers` called for each request. See [Request headers and CSRF tokens](#request-headers-and-csrf-tokens) |
+
+`requestHeaders` has no attribute so that credentials do not end up in markup. It is declared in `wcBindable.inputs`, so a binding system can set it.
+
 **Server-authoritative fields (intentionally not Shell attributes).** `rpId`, `userVerification`, and `attestation` are configured on the server-side `WebAuthnCore` (see [Server setup](#server-setup)) and returned to the browser inside the challenge option blob. There is deliberately no `rp-id` / `user-verification` / `attestation` attribute on `<passkey-auth>`: letting a page override server-issued values would let a compromised Shell downgrade `userVerification` from `"required"` to `"discouraged"`, or force `attestation` to `"none"` to hide a swapped authenticator. The Shell consumes the server's values verbatim.
 
 ### Commands
@@ -257,7 +265,27 @@ Response is a `PublicKeyCredentialCreationOptionsJSON` or `PublicKeyCredentialRe
 ```
 Response: `{ "credentialId": "…", "user": { … } | null }`.
 
-Both endpoints expect a session cookie / header the server-side `resolveSessionId` hook can decode; the Shell uses `credentials: "include"` on the fetch so cookies flow automatically.
+Both endpoints expect a session cookie / header the server-side `resolveSessionId` hook can decode; the Shell uses `credentials: "include"` on the fetch so cookies flow automatically, and adds the headers described below. Both requests refuse redirects.
+
+### Request headers and CSRF tokens
+
+Each request carries `content-type: application/json`, then:
+
+1. **`requestHeaders`**, when set. An object is copied when assigned. A function is called for each request with `{ phase: "challenge" | "verify", mode, url }`, so it can read a token that changes, and it must return the headers synchronously (a promise could outlive `abort()`). A value that is not a string, or a name or value that `fetch` would refuse, fails the ceremony before any request, without quoting the value. A `content-type` in it is replaced, since the body is JSON.
+
+   ```js
+   // Django: the csrftoken cookie as X-CSRFToken
+   el.requestHeaders = () => {
+     const token = document.cookie.match(/(?:^|; )csrftoken=([^;]*)/)?.[1];
+     return token ? { "X-CSRFToken": token } : null;
+   };
+   // A bearer-token API
+   el.requestHeaders = { Authorization: `Bearer ${token}` };
+   ```
+
+2. **A CSRF token**, for an endpoint of the page's own origin only, read again for every request. The `XSRF-TOKEN` cookie (Laravel), percent-decoded, is sent as `X-XSRF-TOKEN`; without it, `<meta name="csrf-token">` (Laravel, Rails) as `X-CSRF-TOKEN`. Only one of the two is sent: Laravel reads `X-CSRF-TOKEN` first, so a stale meta tag would defeat a fresh cookie. None is added when `requestHeaders` has either. In a sandboxed frame, whose origin is opaque, no token is looked up.
+
+**Redirects are not followed.** A redirect would carry these headers to a URL that was not checked, and browsers drop only `Authorization` on a redirect to another origin. A redirected request fails the ceremony with `… request was redirected; redirects are not followed`; point `challenge-url` and `verify-url` at the endpoints themselves, with the exact path (a trailing-slash redirect counts).
 
 ---
 
