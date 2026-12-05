@@ -1,7 +1,7 @@
 import { encode, decode } from "../codec/base64url.js";
 import { KNOWN_TRANSPORTS_SET } from "../transports.js";
 import {
-  IWcBindable, WebAuthnMode, WebAuthnStatus, WebAuthnUser,
+  IWcBindable, WebAuthnMode, WebAuthnStatus, WebAuthnUser, WebAuthnRequestHeaders,
   PublicKeyCredentialCreationOptionsJSON, PublicKeyCredentialRequestOptionsJSON,
   RegistrationResponseJSON, AuthenticationResponseJSON,
 } from "../types.js";
@@ -54,6 +54,9 @@ export class WebAuthn extends HTMLElement {
       { name: "userName", attribute: "user-name" },
       { name: "userDisplayName", attribute: "user-display-name" },
       { name: "timeout", attribute: "timeout" },
+      // No attribute: it carries credentials (a CSRF token, a bearer
+      // token), which must not be serialised into markup.
+      { name: "requestHeaders" },
     ],
     commands: [
       { name: "start", async: true },
@@ -93,6 +96,7 @@ export class WebAuthn extends HTMLElement {
   // that let unrelated values leak into the reactive surface.
   private _error: Error | null = null;
   private _trigger: boolean = false;
+  private _requestHeaders: WebAuthnRequestHeaders | null = null;
 
   private _abortController: AbortController | null = null;
   private _currentStart: Promise<void> | null = null;
@@ -137,6 +141,22 @@ export class WebAuthn extends HTMLElement {
     return Number.isFinite(n) && n > 0 ? n : 60_000;
   }
   set timeout(value: number) { this.setAttribute("timeout", String(value)); }
+
+  /**
+   * Extra headers for both requests, such as a CSRF token the backend
+   * requires or an `Authorization` header. A function is called for each
+   * request, so it can read a token that changes (a cookie rotated at
+   * login). It must answer synchronously: a promise that never settled
+   * would hold the ceremony past `abort()`, and the next `start()` with it.
+   * Read when the request is built, like the attributes.
+   */
+  get requestHeaders(): WebAuthnRequestHeaders | null { return this._requestHeaders; }
+  set requestHeaders(value: WebAuthnRequestHeaders | null | undefined) {
+    // A copy, so a later change to the caller's object is not sent unseen.
+    this._requestHeaders = typeof value === "function"
+      ? value
+      : value ? Object.freeze({ ...value }) : null;
+  }
 
   // --- Output state ---
 
@@ -420,13 +440,16 @@ export class WebAuthn extends HTMLElement {
       // usernameless ("discoverable credential") flow.
       body.userId = this.userId;
     }
-    const res = await fetch(this.challengeUrl, {
+    const url = this.challengeUrl;
+    const res = await fetch(url, {
       method: "POST",
       credentials: "include", // session cookie must accompany the challenge req
-      headers: { "content-type": "application/json" },
+      headers: this._buildHeaders("challenge", mode, url),
       body: JSON.stringify(body),
+      redirect: "manual", // see `_refuseRedirect`
       signal,
     });
+    _refuseRedirect(res, "challenge");
     if (!res.ok) {
       const text = await res.text().catch(() => "");
       throw new Error(`[@csbc-dev/webauthn] challenge request failed (${res.status}): ${text || res.statusText}`);
@@ -481,13 +504,16 @@ export class WebAuthn extends HTMLElement {
     const serialized = mode === "register"
       ? _serializeRegistration(credential)
       : _serializeAuthentication(credential);
-    const res = await fetch(this.verifyUrl, {
+    const url = this.verifyUrl;
+    const res = await fetch(url, {
       method: "POST",
       credentials: "include",
-      headers: { "content-type": "application/json" },
+      headers: this._buildHeaders("verify", mode, url),
       body: JSON.stringify({ mode, credential: serialized }),
+      redirect: "manual", // see `_refuseRedirect`
       signal,
     });
+    _refuseRedirect(res, "verify");
     if (!res.ok) {
       const text = await res.text().catch(() => "");
       throw new Error(`[@csbc-dev/webauthn] verify request failed (${res.status}): ${text || res.statusText}`);
@@ -502,6 +528,43 @@ export class WebAuthn extends HTMLElement {
     // observers rely on.
     _validateVerifyResponse(parsed);
     return parsed;
+  }
+
+  /**
+   * The headers of one request: the page's `requestHeaders`, then the CSRF
+   * header, then `content-type`, which the JSON body decides. A header value
+   * is never quoted in an error: it may be a credential, and `error` is a
+   * bindable output.
+   */
+  private _buildHeaders(phase: "challenge" | "verify", mode: WebAuthnMode, url: string): Headers {
+    const headers = new Headers();
+    const supplied = this._requestHeaders;
+    const extra: unknown = typeof supplied === "function" ? supplied({ phase, mode, url }) : supplied;
+    if (extra != null) {
+      if (typeof extra !== "object" || typeof (extra as { then?: unknown }).then === "function") {
+        throw new Error("[@csbc-dev/webauthn] requestHeaders must give an object of header values, synchronously.");
+      }
+      for (const [name, value] of Object.entries(extra)) {
+        if (typeof value !== "string") {
+          throw new Error("[@csbc-dev/webauthn] every value in requestHeaders must be a string.");
+        }
+        // Checked here rather than left to `Headers`, whose message may
+        // quote the value, and which not every runtime checks.
+        if (!_HEADER_NAME.test(name) || !_isHeaderValue(value)) {
+          throw new Error("[@csbc-dev/webauthn] requestHeaders holds a header that fetch refuses.");
+        }
+        headers.set(name, value);
+      }
+    }
+    // One CSRF header only, and none when the page chose its own: Laravel
+    // reads X-CSRF-TOKEN first, so a stale meta tag would defeat a fresh
+    // cookie.
+    if (!headers.has("X-CSRF-TOKEN") && !headers.has("X-XSRF-TOKEN")) {
+      const csrf = _readCsrfHeader(url);
+      if (csrf) headers.set(csrf[0], csrf[1]);
+    }
+    headers.set("content-type", "application/json");
+    return headers;
   }
 
   private _failStatus(err: Error): void {
@@ -577,6 +640,71 @@ function _serializeRegistration(cred: PublicKeyCredential): RegistrationResponse
       ? { authenticatorAttachment: cred.authenticatorAttachment as "platform" | "cross-platform" }
       : {}),
   };
+}
+
+/**
+ * The CSRF header for `url`, read again for every request so a token that a
+ * login rotated is picked up. A CSRF token is a secret of this origin, so it
+ * goes only to an endpoint of the same origin. The `XSRF-TOKEN` cookie
+ * (Laravel; percent-encoded) comes first: the meta tag of a page that stays
+ * open across a login holds the old token. Without it, the
+ * `<meta name="csrf-token">` of Laravel and Rails.
+ */
+function _readCsrfHeader(url: string): readonly ["X-XSRF-TOKEN" | "X-CSRF-TOKEN", string] | null {
+  let target: URL;
+  try {
+    target = new URL(url, document.baseURI);
+  } catch {
+    return null; // fetch reports the URL itself.
+  }
+  // `self.origin`, not `location.origin`: only the former is opaque ("null")
+  // in a sandboxed frame, where reading `document.cookie` throws.
+  if (target.origin !== self.origin) return null;
+  const cookie = _readXsrfCookie();
+  if (cookie) return ["X-XSRF-TOKEN", cookie];
+  const meta = document.querySelector('meta[name="csrf-token"]')?.getAttribute("content");
+  return meta && _isHeaderValue(meta) ? ["X-CSRF-TOKEN", meta] : null;
+}
+
+function _readXsrfCookie(): string | null {
+  const match = /(?:^|; )XSRF-TOKEN=([^;]*)/.exec(document.cookie);
+  if (!match) return null;
+  let value: string;
+  try {
+    value = decodeURIComponent(match[1]);
+  } catch {
+    return null; // Not percent-encoded, so not written by Laravel.
+  }
+  return _isHeaderValue(value) ? value : null;
+}
+
+/** An HTTP token (RFC 9110 §5.6.2), which is what `Headers` accepts as a name. */
+const _HEADER_NAME = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+
+/**
+ * Whether `Headers` accepts the value: a byte string without NUL, CR or LF.
+ * Laravel and Rails write ASCII tokens; anything else is not theirs.
+ */
+function _isHeaderValue(value: string): boolean {
+  return /^[\t\x20-\x7E\x80-\xFF]*$/.test(value);
+}
+
+/**
+ * Redirects are not followed. A redirect would carry the request's headers,
+ * the CSRF token and the page's `requestHeaders` included, to a URL that was
+ * not checked: the CSRF token is sent only to this origin, and an endpoint
+ * that redirects elsewhere would defeat that. Browsers drop `Authorization`
+ * on such a redirect, but not other headers. With `redirect: "manual"` the
+ * response is opaque, so the failure is named here rather than reported as
+ * status 0.
+ */
+function _refuseRedirect(res: Response, phase: "challenge" | "verify"): void {
+  if (res.type === "opaqueredirect") {
+    throw new Error(
+      `[@csbc-dev/webauthn] ${phase} request was redirected; redirects are not followed. ` +
+      `Point ${phase}-url at the endpoint itself.`
+    );
+  }
 }
 
 /**

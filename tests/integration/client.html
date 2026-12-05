@@ -30,15 +30,10 @@
     const log = [];
     function record(...args) { log.push(args.join(" ")); logEl.textContent = log.join("\n"); }
 
-    // Patch fetch so every WebAuthn call carries a stable session header.
-    // Real apps would carry a session cookie; simpler to use a header here.
+    // Every WebAuthn call carries a stable session header, through the
+    // element's `requestHeaders` (see `fresh()`). Real apps would carry a
+    // session cookie; simpler to use a header here.
     const SESSION = "e2e-session";
-    const realFetch = window.fetch;
-    window.fetch = (input, init = {}) => {
-      const headers = new Headers(init.headers);
-      headers.set("x-session-id", SESSION);
-      return realFetch(input, { ...init, headers });
-    };
 
     // Tests drive the page by calling window functions exposed below.
     // The page exposes the result object on #results so tests can read it
@@ -56,6 +51,11 @@
       el.setAttribute("challenge-url", "/api/webauthn/challenge");
       el.setAttribute("verify-url", "/api/webauthn/verify");
       for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v);
+      // The function form, read for each request, so both phases are covered.
+      el.requestHeaders = ({ phase }) => {
+        record("headers for", phase);
+        return { "x-session-id": SESSION };
+      };
       document.body.appendChild(el);
       return el;
     }
