@@ -44,7 +44,8 @@ holds no async ceremony logic at all.
 
 ## Prerequisites
 
-- **Node ≥ 20**
+- **Node ≥ 22** for the Vite examples: the `@wc-bindable` `^0.14.0` adapters they
+  use declare it. The two servers run on Node ≥ 20.
 - A platform authenticator works out of the box: **Windows Hello**, **Touch
   ID**, an Android phone, or a security key. `localhost` is a WebAuthn secure
   context, so no TLS cert is needed.

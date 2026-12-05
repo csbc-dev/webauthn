@@ -10,7 +10,7 @@
   },
   "dependencies": {
     "@csbc-dev/webauthn": "file:../..",
-    "@wc-bindable/core": "^0.7.0"
+    "@wc-bindable/core": "^0.14.0"
   },
   "devDependencies": {
     "vite": "^8.0.0"
