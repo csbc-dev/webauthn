@@ -21,7 +21,10 @@
 
   <script type="module">
     import { bootstrapWebAuthn } from "@csbc-dev/webauthn";
-    bootstrapWebAuthn();
+    // `?late` leaves the definition to the test.
+    if (location.search !== "?late") bootstrapWebAuthn();
+    window.bootstrap = bootstrapWebAuthn;
+    window.SESSION_HEADERS = { "x-session-id": "e2e-session" };
 
     const statusEl = document.getElementById("status");
     const resultsEl = document.getElementById("results");

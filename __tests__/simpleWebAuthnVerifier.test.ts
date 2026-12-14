@@ -343,4 +343,14 @@ describe("SimpleWebAuthnVerifier", () => {
   it("constructs without throwing — load happens lazily on first verify", () => {
     expect(() => new SimpleWebAuthnVerifier()).not.toThrow();
   });
+
+  it("reports a library that cannot be loaded as the server's failure, not as a verdict", async () => {
+    vi.resetModules();
+    vi.doMock("@simplewebauthn/server", () => { throw new Error("Cannot find package '@simplewebauthn/server'"); });
+    const { SimpleWebAuthnVerifier: Mod } = await import("../src/server/SimpleWebAuthnVerifier");
+    const error: any = await new Mod().verifyRegistration({} as any).catch((e) => e);
+    expect(error).toBeInstanceOf(Error);
+    expect(error).toMatchObject({ status: 500, clientVisible: false });
+    vi.doUnmock("@simplewebauthn/server");
+  });
 });

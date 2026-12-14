@@ -2,9 +2,16 @@ import { encode, decode } from "../codec/base64url.js";
 import { KNOWN_TRANSPORTS_SET } from "../transports.js";
 import {
   IWcBindable, WebAuthnMode, WebAuthnStatus, WebAuthnUser, WebAuthnRequestHeaders,
-  PublicKeyCredentialCreationOptionsJSON, PublicKeyCredentialRequestOptionsJSON,
+  WebAuthnRequestError, PublicKeyCredentialCreationOptionsJSON, PublicKeyCredentialRequestOptionsJSON,
   RegistrationResponseJSON, AuthenticationResponseJSON,
 } from "../types.js";
+
+/** Default limit for one request to `challenge-url` or `verify-url`. */
+const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
+/** The largest delay `setTimeout` takes; a larger one fires at once. */
+const MAX_TIMER_MS = 2 ** 31 - 1;
+/** How much of a response body an error message quotes. */
+const BODY_SNIPPET_CHARS = 120;
 
 /**
  * Browser shell for WebAuthn / Passkeys.
@@ -20,8 +27,9 @@ import {
  *   3. POST `verify-url` with the serialized credential for Core verification
  *
  * Status flows `idle → challenging → creating|asserting → verifying →
- * completed`. Errors land the Shell in `error` with `error` populated; the
- * next `start()` resets back to `idle`.
+ * completed`. Errors, an abort included, land the Shell in `error` with
+ * `error` populated; the next `start()` clears the previous outcome and goes
+ * to `challenging`.
  *
  * This is Case C (thick Shell, control/data split) — identical architecture
  * to s3-uploader, with credential material taking the place of blob bytes.
@@ -54,6 +62,7 @@ export class WebAuthn extends HTMLElement {
       { name: "userName", attribute: "user-name" },
       { name: "userDisplayName", attribute: "user-display-name" },
       { name: "timeout", attribute: "timeout" },
+      { name: "requestTimeout", attribute: "request-timeout" },
       // No attribute: it carries credentials (a CSRF token, a bearer
       // token), which must not be serialised into markup.
       { name: "requestHeaders" },
@@ -82,7 +91,7 @@ export class WebAuthn extends HTMLElement {
       "mode",
       "challenge-url", "verify-url",
       "user-id", "user-name", "user-display-name",
-      "timeout",
+      "timeout", "request-timeout",
     ];
   }
 
@@ -96,6 +105,9 @@ export class WebAuthn extends HTMLElement {
   // that let unrelated values leak into the reactive surface.
   private _error: Error | null = null;
   private _trigger: boolean = false;
+  // The start() that `trigger` stands for. Only the end of that ceremony puts
+  // the flag back; an older one that unwinds late must not.
+  private _triggerGeneration: number = 0;
   private _requestHeaders: WebAuthnRequestHeaders | null = null;
 
   private _abortController: AbortController | null = null;
@@ -110,37 +122,62 @@ export class WebAuthn extends HTMLElement {
   // fresh generation and only proceeds once all earlier generations have
   // unwound, so the actual ceremonies run strictly one-at-a-time.
   private _startGeneration: number = 0;
+  // abort() reaches every start() up to this generation. A start() begins its
+  // ceremony in a microtask, and later still when it waits for the previous one
+  // to unwind; until then there is no AbortController to abort.
+  private _abortedGeneration: number = 0;
+  // The generation of the ceremony that is running.
+  private _ceremonyGeneration: number = 0;
   private _startChain: Promise<void> = Promise.resolve();
 
   // --- Attribute / input mapping ---
 
-  get mode(): WebAuthnMode {
-    const v = this.getAttribute("mode");
-    return v === "authenticate" ? "authenticate" : "register";
+  /** Property → attribute. `null` and `undefined` remove the attribute: a
+   *  binding whose value is not there yet would otherwise write the text
+   *  "undefined", which passes for a user id. */
+  private _reflect(attribute: string, value: string | number | null | undefined): void {
+    if (value == null) this.removeAttribute(attribute);
+    else this.setAttribute(attribute, String(value));
   }
-  set mode(value: WebAuthnMode) { this.setAttribute("mode", value); }
+
+  /** `""` when the attribute is missing or is neither of the two values;
+   *  `start()` then fails rather than guess, since guessing "register" would
+   *  create a passkey on a sign-in page. */
+  get mode(): WebAuthnMode | "" {
+    const v = this.getAttribute("mode");
+    return v === "authenticate" || v === "register" ? v : "";
+  }
+  set mode(value: WebAuthnMode | "" | null | undefined) { this._reflect("mode", value); }
 
   get challengeUrl(): string { return this.getAttribute("challenge-url") || ""; }
-  set challengeUrl(value: string) { this.setAttribute("challenge-url", value); }
+  set challengeUrl(value: string | null | undefined) { this._reflect("challenge-url", value); }
 
   get verifyUrl(): string { return this.getAttribute("verify-url") || ""; }
-  set verifyUrl(value: string) { this.setAttribute("verify-url", value); }
+  set verifyUrl(value: string | null | undefined) { this._reflect("verify-url", value); }
 
   get userId(): string { return this.getAttribute("user-id") || ""; }
-  set userId(value: string) { this.setAttribute("user-id", value); }
+  set userId(value: string | null | undefined) { this._reflect("user-id", value); }
 
   get userName(): string { return this.getAttribute("user-name") || ""; }
-  set userName(value: string) { this.setAttribute("user-name", value); }
+  set userName(value: string | null | undefined) { this._reflect("user-name", value); }
 
   get userDisplayName(): string { return this.getAttribute("user-display-name") || ""; }
-  set userDisplayName(value: string) { this.setAttribute("user-display-name", value); }
+  set userDisplayName(value: string | null | undefined) { this._reflect("user-display-name", value); }
 
-  get timeout(): number {
-    const v = this.getAttribute("timeout");
+  /** How long the browser waits for the authenticator. The `timeout` in the
+   *  server's option blob wins, and `WebAuthnCore` always sends one. */
+  get timeout(): number { return this._milliseconds("timeout", 60_000); }
+  set timeout(value: number | null | undefined) { this._reflect("timeout", value); }
+
+  /** How long each request to the server may take, its answer included. */
+  get requestTimeout(): number { return this._milliseconds("request-timeout", DEFAULT_REQUEST_TIMEOUT_MS); }
+  set requestTimeout(value: number | null | undefined) { this._reflect("request-timeout", value); }
+
+  private _milliseconds(attribute: string, fallback: number): number {
+    const v = this.getAttribute(attribute);
     const n = v != null ? Number(v) : NaN;
-    return Number.isFinite(n) && n > 0 ? n : 60_000;
+    return Number.isFinite(n) && n > 0 ? n : fallback;
   }
-  set timeout(value: number) { this.setAttribute("timeout", String(value)); }
 
   /**
    * Extra headers for both requests, such as a CSRF token the backend
@@ -153,9 +190,15 @@ export class WebAuthn extends HTMLElement {
   get requestHeaders(): WebAuthnRequestHeaders | null { return this._requestHeaders; }
   set requestHeaders(value: WebAuthnRequestHeaders | null | undefined) {
     // A copy, so a later change to the caller's object is not sent unseen.
+    // Spreading a `Headers` or a `Map` gives `{}`, which would drop the
+    // credentials without a word: the first is read properly, anything else
+    // that is not a plain record is kept and refused when the request is built.
     this._requestHeaders = typeof value === "function"
       ? value
-      : value ? Object.freeze({ ...value }) : null;
+      : !value ? null
+      : _isHeaders(value) ? Object.freeze(Object.fromEntries(_headerEntries(value)))
+      : _isIterable(value) ? value
+      : Object.freeze({ ...value });
   }
 
   // --- Output state ---
@@ -172,8 +215,10 @@ export class WebAuthn extends HTMLElement {
     //
     // Semantics — edge-triggered, not level-triggered:
     //   false→true  : start() a ceremony. Trigger is flipped back to
-    //                 false automatically on completion (success or
-    //                 failure); the app does NOT need to reset it.
+    //                 false automatically when that ceremony ends (success,
+    //                 failure or abort), just before the final status is
+    //                 announced, so a listener of `completed` or `error` can
+    //                 set it again. The app does NOT need to reset it.
     //   true→false  : explicit abort(). This allows a framework bound to
     //                 `trigger` to cancel an in-flight ceremony by writing
     //                 `el.trigger = false`. Without this, the only cancel
@@ -189,13 +234,24 @@ export class WebAuthn extends HTMLElement {
     if (v === this._trigger) return;
     if (v) {
       this._setTrigger(true);
-      this.start().catch(() => {}).finally(() => this._setTrigger(false));
+      // A listener of that event may have taken it back already.
+      if (!this._trigger) return;
+      const run = this.start();
+      const generation = this._triggerGeneration = this._startGeneration;
+      // The ceremony itself puts the flag back; this is for a start() that
+      // never got to run one, because a newer start() replaced it.
+      run.catch(() => {}).finally(() => this._releaseTrigger(generation));
     } else {
       // true→false: cancel any in-flight ceremony. _setTrigger also
       // fires the change event so observers see the cancel.
       this.abort();
       this._setTrigger(false);
     }
+  }
+
+  /** The ceremony that `trigger` stands for has ended. */
+  private _releaseTrigger(generation: number): void {
+    if (this._trigger && this._triggerGeneration === generation) this._setTrigger(false);
   }
 
   // --- Setters / dispatch ---
@@ -258,11 +314,12 @@ export class WebAuthn extends HTMLElement {
    * for it to unwind before starting fresh. The pending navigator.credentials
    * call is cancelled via its AbortSignal so the browser's UI dismisses.
    *
-   * Generation note: when three or more `start()` calls overlap, only the
-   * latest one runs the ceremony. Earlier-but-still-pending segments
-   * resolve silently (no rejection, no event) once they detect a newer
-   * generation has superseded them — they do NOT each run a ceremony in
-   * sequence. Callers awaiting a superseded `start()` see a clean resolve.
+   * Generation note: when several `start()` calls overlap, only the latest
+   * one runs the ceremony. Earlier-but-still-pending segments reject with an
+   * `AbortError` once they detect that a newer generation has superseded them
+   * — like a ceremony that was already running, and without an event, since
+   * the newer one is about to report. A resolved promise therefore always
+   * means `completed`: code after `await el.start()` may rely on it.
    */
   async start(): Promise<void> {
     // Serialize overlapping start() calls through a single chain. Each
@@ -283,7 +340,7 @@ export class WebAuthn extends HTMLElement {
     // before aborting it: deadlock whenever the previous ceremony is
     // blocked on a never-resolving fetch.
     const gen = ++this._startGeneration;
-    if (this._currentStart) this.abort();
+    if (this._currentStart) this._abortCurrent();
 
     const run = async (): Promise<void> => {
       // Drain the previous ceremony if it is still live. It was
@@ -297,8 +354,10 @@ export class WebAuthn extends HTMLElement {
       // during the above await. If so, our work is obsolete — the
       // newer segment is the one that should run the ceremony, and
       // it will also be aborting this one via its own synchronous
-      // abort path. Resolve silently rather than double-run.
-      if (gen !== this._startGeneration) return;
+      // abort path. Reject rather than double-run.
+      if (gen !== this._startGeneration) {
+        throw new DOMException("[@csbc-dev/webauthn] superseded by a newer start().", "AbortError");
+      }
 
       // Reset visible state for the new attempt. A prior `completed`
       // would otherwise leak into the current ceremony's early phases.
@@ -310,7 +369,8 @@ export class WebAuthn extends HTMLElement {
       this._setCredentialId("");
       this._setUser(null);
 
-      const promise = this._runCeremony();
+      this._ceremonyGeneration = gen;
+      const promise = this._runCeremony(gen);
       const clear = (): void => {
         if (this._currentStart === promise) this._currentStart = null;
       };
@@ -328,7 +388,19 @@ export class WebAuthn extends HTMLElement {
     return myTurn;
   }
 
+  /**
+   * Cancel the ceremony, whether it is running or a `start()` is still on its
+   * way to run one. It ends in `error` with an `AbortError`.
+   *
+   * During `verifying` this only stops waiting for the answer. The server may
+   * have received the response already and store the credential anyway.
+   */
   abort(): void {
+    this._abortedGeneration = this._startGeneration;
+    this._abortCurrent();
+  }
+
+  private _abortCurrent(): void {
     if (this._abortController) {
       try { this._abortController.abort(); } catch { /* already aborted */ }
       this._abortController = null;
@@ -337,24 +409,26 @@ export class WebAuthn extends HTMLElement {
 
   // --- Ceremony internals ---
 
-  private async _runCeremony(): Promise<void> {
+  private async _runCeremony(gen: number): Promise<void> {
+    const refuse = (err: Error): never => { this._failStatus(err); throw err; };
+    const mode = this.mode;
+    if (!mode) {
+      return refuse(new Error("[@csbc-dev/webauthn] mode attribute must be \"register\" or \"authenticate\"."));
+    }
     if (!this.challengeUrl) {
-      const err = new Error("[@csbc-dev/webauthn] challenge-url attribute is required.");
-      this._failStatus(err);
-      throw err;
+      return refuse(new Error("[@csbc-dev/webauthn] challenge-url attribute is required."));
     }
     if (!this.verifyUrl) {
-      const err = new Error("[@csbc-dev/webauthn] verify-url attribute is required.");
-      this._failStatus(err);
-      throw err;
+      return refuse(new Error("[@csbc-dev/webauthn] verify-url attribute is required."));
     }
     if (typeof navigator === "undefined" || !navigator.credentials) {
-      const err = new Error("[@csbc-dev/webauthn] navigator.credentials is not available in this environment.");
-      this._failStatus(err);
-      throw err;
+      return refuse(new Error("[@csbc-dev/webauthn] navigator.credentials is not available in this environment."));
+    }
+    // abort() came before there was anything to abort.
+    if (gen <= this._abortedGeneration) {
+      return refuse(new DOMException("[@csbc-dev/webauthn] aborted before the ceremony began.", "AbortError"));
     }
 
-    const mode = this.mode;
     const ac = new AbortController();
     this._abortController = ac;
 
@@ -405,6 +479,7 @@ export class WebAuthn extends HTMLElement {
       // verify-response user must remain null here rather than carry over a
       // stale value from a prior set in this ceremony's lifetime.
       this._setUser(verifyResult.user ?? null);
+      this._releaseTrigger(this._ceremonyGeneration);
       this._setStatus("completed");
     } finally {
       // Clear the AbortController slot on success AND failure alike —
@@ -440,21 +515,50 @@ export class WebAuthn extends HTMLElement {
       // usernameless ("discoverable credential") flow.
       body.userId = this.userId;
     }
-    const url = this.challengeUrl;
-    const res = await fetch(url, {
-      method: "POST",
-      credentials: "include", // session cookie must accompany the challenge req
-      headers: this._buildHeaders("challenge", mode, url),
-      body: JSON.stringify(body),
-      redirect: "manual", // see `_refuseRedirect`
-      signal,
-    });
-    _refuseRedirect(res, "challenge");
-    if (!res.ok) {
-      const text = await res.text().catch(() => "");
-      throw new Error(`[@csbc-dev/webauthn] challenge request failed (${res.status}): ${text || res.statusText}`);
+    return await this._post("challenge", mode, this.challengeUrl, body, signal);
+  }
+
+  /**
+   * One request to the server, from the headers to the parsed answer, within
+   * `requestTimeout`. Without a limit of its own a server that accepts the
+   * connection and never answers would hold the ceremony for good: browsers
+   * do not give up on a request by themselves.
+   */
+  private async _post(
+    phase: "challenge" | "verify", mode: WebAuthnMode, url: string,
+    body: unknown, signal: AbortSignal,
+  ): Promise<any> {
+    const limit = Math.min(this.requestTimeout, MAX_TIMER_MS);
+    const request = new AbortController();
+    const onAbort = (): void => request.abort(signal.reason);
+    if (signal.aborted) onAbort();
+    else signal.addEventListener("abort", onAbort, { once: true });
+    let timedOut = false;
+    const timer = setTimeout(() => { timedOut = true; request.abort(); }, limit);
+    try {
+      const res = await fetch(url, {
+        method: "POST",
+        credentials: "include", // the session cookie must accompany both requests
+        headers: this._buildHeaders(phase, mode, url),
+        body: JSON.stringify(body),
+        redirect: "manual", // see `_refuseRedirect`
+        signal: request.signal,
+      });
+      _refuseRedirect(res, phase);
+      if (!res.ok) {
+        const text = await res.text().catch(() => "");
+        throw _requestError(phase, res.status, text || res.statusText);
+      }
+      return await _parseJsonOrThrow(res, phase);
+    } catch (e: unknown) {
+      if (timedOut) {
+        throw new DOMException(`[@csbc-dev/webauthn] ${phase} request got no answer within ${limit} ms.`, "TimeoutError");
+      }
+      throw e;
+    } finally {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", onAbort);
     }
-    return await _parseJsonOrThrow(res, "challenge");
   }
 
   private async _createCredential(
@@ -504,21 +608,7 @@ export class WebAuthn extends HTMLElement {
     const serialized = mode === "register"
       ? _serializeRegistration(credential)
       : _serializeAuthentication(credential);
-    const url = this.verifyUrl;
-    const res = await fetch(url, {
-      method: "POST",
-      credentials: "include",
-      headers: this._buildHeaders("verify", mode, url),
-      body: JSON.stringify({ mode, credential: serialized }),
-      redirect: "manual", // see `_refuseRedirect`
-      signal,
-    });
-    _refuseRedirect(res, "verify");
-    if (!res.ok) {
-      const text = await res.text().catch(() => "");
-      throw new Error(`[@csbc-dev/webauthn] verify request failed (${res.status}): ${text || res.statusText}`);
-    }
-    const parsed = await _parseJsonOrThrow(res, "verify");
+    const parsed = await this._post("verify", mode, this.verifyUrl, { mode, credential: serialized }, signal);
     // The verify response is server-supplied JSON — a compromised /
     // mis-configured server could ship a payload with the wrong shape
     // (e.g. credentialId as a number, user as a string). Without this
@@ -541,10 +631,14 @@ export class WebAuthn extends HTMLElement {
     const supplied = this._requestHeaders;
     const extra: unknown = typeof supplied === "function" ? supplied({ phase, mode, url }) : supplied;
     if (extra != null) {
-      if (typeof extra !== "object" || typeof (extra as { then?: unknown }).then === "function") {
-        throw new Error("[@csbc-dev/webauthn] requestHeaders must give an object of header values, synchronously.");
+      const entries = _isHeaders(extra) ? _headerEntries(extra) : null;
+      if (
+        !entries &&
+        (typeof extra !== "object" || _isIterable(extra) || typeof (extra as { then?: unknown }).then === "function")
+      ) {
+        throw new Error("[@csbc-dev/webauthn] requestHeaders must give a plain object of header values or a Headers, synchronously.");
       }
-      for (const [name, value] of Object.entries(extra)) {
+      for (const [name, value] of entries ?? Object.entries(extra)) {
         if (typeof value !== "string") {
           throw new Error("[@csbc-dev/webauthn] every value in requestHeaders must be a string.");
         }
@@ -568,6 +662,7 @@ export class WebAuthn extends HTMLElement {
   }
 
   private _failStatus(err: Error): void {
+    this._releaseTrigger(this._ceremonyGeneration);
     this._setError(err);
     this._setStatus("error");
   }
@@ -575,6 +670,7 @@ export class WebAuthn extends HTMLElement {
   // --- Lifecycle ---
 
   connectedCallback(): void {
+    this._upgradeProperties();
     // Hide the element by default — it has no visible UI, only reactive
     // state + commands. Guard against overwriting an application-supplied
     // inline style: an app that sets `display: contents` (to let slotted
@@ -588,8 +684,33 @@ export class WebAuthn extends HTMLElement {
     }
   }
 
+  /**
+   * Take over what was assigned before the element was defined. Such an
+   * assignment creates an own property of the plain element, which hides the
+   * accessor for good: `requestHeaders` was never sent and `trigger` never
+   * started anything, without an error. `trigger` comes last, so that the
+   * ceremony it starts sees the rest.
+   */
+  private _upgradeProperties(): void {
+    for (const name of [...WebAuthn.wcBindable.inputs!.map((i) => i.name), "trigger"]) {
+      if (!Object.prototype.hasOwnProperty.call(this, name)) continue;
+      const self = this as unknown as Record<string, unknown>;
+      const value = self[name];
+      delete self[name];
+      self[name] = value;
+    }
+  }
+
   disconnectedCallback(): void {
-    this.abort();
+    // Moving an element removes and inserts it in one go. Ask again once the
+    // move is over, so that a portal or a re-ordered list does not dismiss the
+    // authenticator prompt. A start() made after the removal is not meant.
+    const generation = this._startGeneration;
+    queueMicrotask(() => {
+      if (this.isConnected) return;
+      this._abortedGeneration = Math.max(this._abortedGeneration, generation);
+      if (this._ceremonyGeneration <= generation) this._abortCurrent();
+    });
   }
 }
 
@@ -689,6 +810,33 @@ function _isHeaderValue(value: string): boolean {
   return /^[\t\x20-\x7E\x80-\xFF]*$/.test(value);
 }
 
+function _isHeaders(value: unknown): value is Headers {
+  return typeof Headers !== "undefined" && value instanceof Headers;
+}
+
+function _headerEntries(headers: Headers): Array<[string, string]> {
+  const out: Array<[string, string]> = [];
+  headers.forEach((value, name) => { out.push([name, value]); });
+  return out;
+}
+
+function _isIterable(value: unknown): boolean {
+  return typeof (value as { [Symbol.iterator]?: unknown } | null | undefined)?.[Symbol.iterator] === "function";
+}
+
+function _snippet(text: string): string {
+  return text.length > BODY_SNIPPET_CHARS ? `${text.slice(0, BODY_SNIPPET_CHARS)}…` : text;
+}
+
+/** An answer outside 2xx. `status` and `phase` are for code, the message for a
+ *  log; the body is quoted in part, since a proxy may answer with a whole page. */
+function _requestError(phase: "challenge" | "verify", status: number, text: string): WebAuthnRequestError {
+  return Object.assign(
+    new Error(`[@csbc-dev/webauthn] ${phase} request failed (${status}): ${_snippet(text)}`),
+    { phase, status },
+  );
+}
+
 /**
  * Redirects are not followed. A redirect would carry the request's headers,
  * the CSRF token and the page's `requestHeaders` included, to a URL that was
@@ -731,7 +879,7 @@ async function _parseJsonOrThrow(res: Response, phase: "challenge" | "verify"): 
       const body = typeof res.text === "function"
         ? await res.text().catch(() => "")
         : "";
-      const snippet = body ? `: ${body.slice(0, 120)}${body.length > 120 ? "…" : ""}` : "";
+      const snippet = body ? `: ${_snippet(body)}` : "";
       throw new Error(
         `[@csbc-dev/webauthn] ${phase} response was not application/json ` +
         `(content-type: ${ct || "<missing>"}) — check the server is returning JSON${snippet}`

@@ -7,13 +7,15 @@ export {
   createWebAuthnHandlers,
   type WebAuthnHandlers,
   type CreateWebAuthnHandlersOptions,
+  type WebAuthnAuthenticated,
+  type WebAuthnHandlerErrorContext,
 } from "./createWebAuthnHandlers.js";
 
 export type {
   IChallengeStore, ICredentialStore, IWebAuthnVerifier,
   CredentialRecord, ChallengeSlot,
   WebAuthnCoreOptions, WebAuthnMode, WebAuthnStatus, WebAuthnUser,
-  UserVerificationRequirement, AttestationConveyancePreference,
+  UserVerificationRequirement, AttestationConveyancePreference, ResidentKeyRequirement,
   RegistrationResponseJSON, AuthenticationResponseJSON,
   VerifiedRegistration, VerifiedAuthentication,
   PublicKeyCredentialCreationOptionsJSON, PublicKeyCredentialRequestOptionsJSON,

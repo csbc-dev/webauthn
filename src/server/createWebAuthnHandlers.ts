@@ -1,5 +1,5 @@
 import { WebAuthnCore } from "../core/WebAuthnCore.js";
-import { WebAuthnUser } from "../types.js";
+import { CredentialRecord, WebAuthnUser } from "../types.js";
 import { HttpError, _statusFromError } from "./HttpError.js";
 
 // base64url alphabet (no padding). Used to sanity-check credential.id /
@@ -77,28 +77,54 @@ export interface WebAuthnHandlers {
   verify(request: Request): Promise<Response>;
 }
 
+/** What `onAuthenticated` learns about a sign-in that has been verified. */
+export interface WebAuthnAuthenticated {
+  /** The owner of the credential, as stored at registration. */
+  readonly userId: string;
+  readonly credentialId: string;
+  /** What `resolveUser` returned, reduced to the three public members;
+   *  `null` without that hook. */
+  readonly user: WebAuthnUser | null;
+}
+
+/** Where a failure reported to `onError` came from. */
+export interface WebAuthnHandlerErrorContext {
+  readonly endpoint: "challenge" | "verify";
+  /** The status the client is answered with. */
+  readonly status: number;
+  readonly request: Request;
+}
+
 export interface CreateWebAuthnHandlersOptions {
   /**
    * Resolve a stable per-session identifier from the incoming request.
-   * Typically cookie-derived. Without a stable sessionId the challenge
-   * store cannot bind challenges to a specific browser — two concurrent
-   * ceremonies would clobber each other's slot. Return `null` to reject
-   * the request with 401, or throw an `HttpError(status, message)` to
-   * surface a different status (e.g. 403 for a banned IP).
+   * Typically cookie-derived, and needed before sign-in too: the challenge
+   * of a visitor who is not signed in yet is bound to it as well. Return
+   * `null` to reject the request with 401, or throw an
+   * `HttpError(status, message)` to surface a different status (e.g. 403 for
+   * a banned IP). Any other value that is not a string is a mistake in the
+   * hook — a `Response` returned instead of thrown, say — and answers 500.
    */
   resolveSessionId(request: Request): string | null | Promise<string | null>;
   /**
    * Optional: map the verified credential back to a user descriptor that
-   * the Shell should show. If omitted, verify() returns `{ credentialId }`
-   * only and the Shell reads whatever user context it already has.
+   * the Shell should show. If omitted, verify() answers `user: null` and the
+   * Shell reads whatever user context it already has.
+   *
+   * Only `id`, `name` and `displayName` are sent, so the hook may return a
+   * whole database row. Returning `null` or `undefined` says that the account
+   * no longer exists: a sign-in is then refused, like an unknown credential.
    */
-  resolveUser?(userId: string): WebAuthnUser | null | Promise<WebAuthnUser | null>;
+  resolveUser?(userId: string): WebAuthnUser | null | undefined | Promise<WebAuthnUser | null | undefined>;
   /**
-   * Registration only. The challenge POST carries a `user` body the caller
-   * supplies — but trusting it verbatim would let a malicious client
-   * register passkeys against other users. This hook lets the application
-   * normalize / override the user based on session state (e.g. pin
-   * user.id to the currently-signed-in account).
+   * Required for registration; without it `mode: "register"` is refused with
+   * 403. The challenge POST carries a `user` body the caller supplies, and
+   * trusting it verbatim would let a malicious client register a passkey on
+   * somebody else's account and then sign in as them. This hook decides whose
+   * account it is, from session state (e.g. pin user.id to the
+   * currently-signed-in account). `user.id` also becomes the WebAuthn user
+   * handle, which an authenticator may reveal without verifying the user:
+   * use an opaque id, not an e-mail address.
    *
    * Throw `HttpError(401, "...")` (or any Error with a `.status`) for
    * authentication failures — the handler surfaces the status verbatim
@@ -146,13 +172,38 @@ export interface CreateWebAuthnHandlersOptions {
    *     a separate "username submitted" step has produced an auth-ticket
    *     cookie that this hook reads from `req`.
    *
-   * Return `null` to force usernameless. Throw `HttpError(...)` to
-   * fail fast with a specific status.
+   * Return `null` to force usernameless: any passkey registered here is then
+   * accepted, whoever owns it. Only `null` does that. `undefined` and `""`
+   * answer 500, because `getSession(req)?.userId` without a session would
+   * otherwise turn a step-up into a sign-in with anybody's passkey. Throw
+   * `HttpError(...)` to fail fast with a specific status.
    */
   resolveAuthenticationUserId?(
     request: Request,
     requestedUserId: string | undefined,
   ): string | null | Promise<string | null>;
+  /**
+   * Authenticate only. Called after the assertion has been verified, before
+   * the answer is sent: the place to start the application's own session. The
+   * handlers verify the passkey and nothing more; without this hook the
+   * browser is told `completed` and nobody is signed in.
+   *
+   * Headers it returns are added to the answer, which is how a `Set-Cookie`
+   * gets there when the framework has no other way. An exception fails the
+   * request, with 500 unless it carries a `.status`.
+   */
+  onAuthenticated?(
+    request: Request,
+    result: WebAuthnAuthenticated,
+  ): HeadersInit | void | Promise<HeadersInit | void>;
+  /**
+   * Called with every exception the handlers turn into an answer, whatever its
+   * status, because the answer itself only says "verify failed". Refused
+   * responses come with the reason as `error.cause`. Filter on
+   * `context.status` for alerts: 5xx is the server's doing. Its own failure
+   * is ignored, and a promise it returns is not awaited.
+   */
+  onError?(error: unknown, context: WebAuthnHandlerErrorContext): void | Promise<void>;
 }
 
 /**
@@ -173,7 +224,30 @@ export function createWebAuthnHandlers(
   const {
     resolveSessionId, resolveUser, normalizeRegistrationUser,
     listExistingCredentials, resolveAuthenticationUserId,
+    onAuthenticated, onError,
   } = options;
+
+  /** Answer an exception, and tell `onError` what it was. */
+  const fail = (
+    e: unknown, endpoint: "challenge" | "verify", request: Request,
+    defaultStatus: number, defaultMessage: string,
+  ): Response => {
+    const status = _statusFromError(e) ?? defaultStatus;
+    if (onError) {
+      // A logger that throws must not turn a refusal into a crash.
+      try {
+        Promise.resolve(onError(e, { endpoint, status, request })).catch(() => {});
+      } catch { /* same */ }
+    }
+    return _json({ error: _clientMessage(e, defaultMessage) }, status);
+  };
+
+  const sessionIdOf = async (request: Request): Promise<string | null> => {
+    const id: unknown = await resolveSessionId(request);
+    if (id == null || id === "") return null;
+    if (typeof id !== "string") throw _hookFault("resolveSessionId must return a string or null.");
+    return id;
+  };
 
   return {
     async challenge(request: Request): Promise<Response> {
@@ -182,7 +256,7 @@ export function createWebAuthnHandlers(
       }
       let sessionId: string | null;
       try {
-        sessionId = await resolveSessionId(request);
+        sessionId = await sessionIdOf(request);
       } catch (e: unknown) {
         // resolveSessionId is allowed to throw for "I cannot decide who
         // this is" — most often a 401/403. Honor caller-supplied status
@@ -192,7 +266,7 @@ export function createWebAuthnHandlers(
         // every other throw, collapse the response body to the fixed
         // "unauthorized" string to avoid leaking internal decode /
         // parsing details to unauthenticated callers.
-        return _json({ error: _clientMessage(e, "unauthorized") }, _statusFromError(e) ?? 401);
+        return fail(e, "challenge", request, 401, "unauthorized");
       }
       if (!sessionId) return _json({ error: "session required" }, 401);
 
@@ -206,13 +280,20 @@ export function createWebAuthnHandlers(
 
       try {
         if (mode === "register") {
-          const proposed: WebAuthnUser | undefined = body?.user;
-          if (!proposed?.id || !proposed?.name || !proposed?.displayName) {
+          // Safe by default, like the authenticate side below: the body says
+          // whose account it is, and nothing here could check that. Without
+          // the hook anybody could add a passkey to anybody's account.
+          if (!normalizeRegistrationUser) {
+            const refused = new HttpError(403, "registration is not enabled");
+            (refused as any).cause = new Error("[@csbc-dev/webauthn] createWebAuthnHandlers has no normalizeRegistrationUser hook.");
+            return fail(refused, "challenge", request, 403, refused.message);
+          }
+          const proposed = body?.user;
+          if (!_isUser(proposed)) {
             return _json({ error: "user.id/name/displayName are required for registration" }, 400);
           }
-          const user = normalizeRegistrationUser
-            ? await normalizeRegistrationUser(request, proposed)
-            : proposed;
+          const user = await normalizeRegistrationUser(request, proposed);
+          if (!user) throw _hookFault("normalizeRegistrationUser must return a user.");
           const existing = listExistingCredentials
             ? await listExistingCredentials(request, user.id)
             : [];
@@ -239,9 +320,16 @@ export function createWebAuthnHandlers(
           const rawUserId = body?.userId;
           const requestedUserId: string | undefined =
             typeof rawUserId === "string" && rawUserId.length > 0 ? rawUserId : undefined;
-          const targetUserId = resolveAuthenticationUserId
-            ? (await resolveAuthenticationUserId(request, requestedUserId)) ?? undefined
-            : undefined;
+          let targetUserId: string | undefined;
+          if (resolveAuthenticationUserId) {
+            const resolved: unknown = await resolveAuthenticationUserId(request, requestedUserId);
+            if (resolved !== null) {
+              if (typeof resolved !== "string" || resolved.length === 0) {
+                throw _hookFault("resolveAuthenticationUserId must return a user id, or null for a usernameless sign-in.");
+              }
+              targetUserId = resolved;
+            }
+          }
           const optionsBlob = await core.createAuthenticationChallenge(sessionId, targetUserId);
           return _json(optionsBlob, 200);
         }
@@ -259,10 +347,7 @@ export function createWebAuthnHandlers(
         // we do not relay raw internal errors (e.g. DB driver messages,
         // file paths from stack traces). Callers that want a specific
         // public-facing message should throw an HttpError.
-        return _json(
-          { error: _clientMessage(e, "challenge failed") },
-          _statusFromError(e) ?? 500,
-        );
+        return fail(e, "challenge", request, 500, "challenge failed");
       }
     },
 
@@ -272,9 +357,9 @@ export function createWebAuthnHandlers(
       }
       let sessionId: string | null;
       try {
-        sessionId = await resolveSessionId(request);
+        sessionId = await sessionIdOf(request);
       } catch (e: unknown) {
-        return _json({ error: _clientMessage(e, "unauthorized") }, _statusFromError(e) ?? 401);
+        return fail(e, "verify", request, 401, "unauthorized");
       }
       if (!sessionId) return _json({ error: "session required" }, 401);
 
@@ -307,16 +392,14 @@ export function createWebAuthnHandlers(
         if (reason) return _json({ error: reason }, 400);
       }
 
-      // Verify and resolveUser have DIFFERENT default statuses on failure
-      // and must not share a catch — collapsing them (the prior shape)
-      // turned a DB outage inside `resolveUser` into a 400 and silently
-      // hid 5xx events from monitoring. Verify failures are almost always
-      // client-caused (expired challenge, wrong origin, replayed
-      // credential) → default 400. resolveUser is application territory
-      // (DB / cache / external IdP) → default 500, so infra alerts tuned
-      // on 5xx still fire. Caller-supplied status via HttpError /
-      // `.status` wins in both cases.
-      let record;
+      // The Core throws for two different reasons and the status tells them
+      // apart. A response it refused (expired challenge, wrong origin,
+      // replayed credential) is the client's doing and carries
+      // `clientVisible: true` → 400. Anything else means that a store or the
+      // verifier could not run → 500, so infra alerts tuned on 5xx fire; a
+      // database outage answered with 400 would stay invisible. Caller-supplied
+      // status via HttpError / `.status` wins in both cases.
+      let record: CredentialRecord;
       try {
         if (mode === "register") {
           record = await core.verifyRegistration(sessionId, credential);
@@ -327,43 +410,82 @@ export function createWebAuthnHandlers(
         // Core's `_failVerify` marks its errors with `clientVisible: true`
         // so we surface them verbatim ("no active challenge", "challenge
         // expired", "mode mismatch", etc.) — those are the documented
-        // public-facing protocol messages. Every other throw (verifier
-        // internals from @simplewebauthn/server, TypeError from malformed
-        // data, DB / store outages) goes through `_clientMessage` so
-        // internal details stay off the wire. Prior shape leaked the raw
-        // exception message unconditionally.
-        return _json(
-          { error: _clientMessage(e, "verify failed") },
-          _statusFromError(e) ?? 400,
-        );
+        // public-facing protocol messages. Every other throw (DB / store
+        // outages, a verifier that is not installed) goes through
+        // `_clientMessage` so internal details stay off the wire.
+        return fail(e, "verify", request, (e as any)?.clientVisible === true ? 400 : 500, "verify failed");
       }
 
       let user: WebAuthnUser | null = null;
       if (resolveUser) {
         try {
-          user = (await resolveUser(record.userId)) ?? null;
+          const found: unknown = await resolveUser(record.userId);
+          if (found != null) {
+            user = _publicUser(found);
+          } else if (mode === "authenticate") {
+            // The account is gone but its passkey still verifies. Letting it
+            // through would report a sign-in for a user who does not exist.
+            // Same status and wording as an unknown credential.
+            const refused = Object.assign(
+              new Error("[@csbc-dev/webauthn] credential not recognized for this session."),
+              { clientVisible: true, cause: new Error(`resolveUser returned no user for ${record.userId}`) },
+            );
+            return fail(refused, "verify", request, 400, "verify failed");
+          }
         } catch (e: unknown) {
           // Same HttpError-only message policy as the challenge catch:
           // preserve caller-supplied messages (HttpError, Error with
           // `.status`) but mask plain internal failures behind the fixed
           // "user lookup failed" string. Prevents DB driver / stack
           // trace fragments from leaking to unauthenticated callers.
-          return _json(
-            { error: _clientMessage(e, "user lookup failed") },
-            _statusFromError(e) ?? 500,
-          );
+          return fail(e, "verify", request, 500, "user lookup failed");
         }
       }
-      return _json({ credentialId: record.credentialId, user }, 200);
+
+      const { userId, credentialId } = record;
+      if (mode === "authenticate" && onAuthenticated) {
+        try {
+          const headers = await onAuthenticated(request, { userId, credentialId, user });
+          return _json({ credentialId, user }, 200, headers ?? undefined);
+        } catch (e: unknown) {
+          return fail(e, "verify", request, 500, "sign-in failed");
+        }
+      }
+      return _json({ credentialId, user }, 200);
     },
   };
 }
 
-function _json(data: unknown, status: number): Response {
-  return new Response(JSON.stringify(data), {
-    status,
-    headers: { "content-type": "application/json" },
-  });
+function _json(data: unknown, status: number, extra?: HeadersInit): Response {
+  const headers = new Headers(extra);
+  headers.set("content-type", "application/json");
+  return new Response(JSON.stringify(data), { status, headers });
+}
+
+/** A hook broke its contract. The server's fault, and its detail is for
+ *  `onError`, not for the client. */
+function _hookFault(message: string): Error {
+  return Object.assign(new Error(`[@csbc-dev/webauthn] ${message}`), { status: 500, clientVisible: false });
+}
+
+function _isUser(v: unknown): v is WebAuthnUser {
+  if (!v || typeof v !== "object") return false;
+  const u = v as Record<string, unknown>;
+  return [u.id, u.name, u.displayName].every((s) => typeof s === "string" && s.length > 0);
+}
+
+/**
+ * The three members the client may see. `resolveUser` tends to return a whole
+ * database row, and sending it as it is would put a password hash in the
+ * browser. A row without them is refused here: the Shell would refuse it too,
+ * but after having been told 200.
+ */
+function _publicUser(found: unknown): WebAuthnUser {
+  const u = found as Record<string, unknown>;
+  if (typeof u.id !== "string" || typeof u.name !== "string" || typeof u.displayName !== "string") {
+    throw _hookFault("resolveUser must return { id, name, displayName } strings.");
+  }
+  return { id: u.id, name: u.name, displayName: u.displayName };
 }
 
 /**
@@ -373,7 +495,8 @@ function _json(data: unknown, status: number): Response {
  * one of three markers:
  *   1. `HttpError` — canonical handler-level opt-in.
  *   2. Any Error with a valid numeric `.status` — typed-error apps that
- *      do not import `HttpError`.
+ *      do not import `HttpError`. `clientVisible: false` opts out: the
+ *      status is meant for the client, the message is not.
  *   3. Any Error with `clientVisible === true` — Core's `_failVerify`
  *      tags its protocol errors with this so the verify catch can relay
  *      them without special-casing the Core class. Also available to
@@ -389,7 +512,7 @@ function _clientMessage(e: unknown, fallback: string): string {
   if (e instanceof HttpError) {
     return typeof e.message === "string" && e.message.length > 0 ? e.message : fallback;
   }
-  if (_statusFromError(e) !== undefined) {
+  if (_statusFromError(e) !== undefined && (e as any).clientVisible !== false) {
     // Error with caller-supplied `.status` — treat as application-
     // explicit just like HttpError. A typed-error-using app that does
     // not import HttpError should still be able to surface its own

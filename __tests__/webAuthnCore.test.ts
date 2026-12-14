@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach } from "vitest";
 import { WebAuthnCore } from "../src/core/WebAuthnCore";
 import { InMemoryChallengeStore } from "../src/stores/InMemoryChallengeStore";
 import { InMemoryCredentialStore } from "../src/stores/InMemoryCredentialStore";
+import { RecordingChallengeStore, clientData } from "./fixtures";
 import { decode } from "../src/codec/base64url";
 import {
   IWebAuthnVerifier, RegistrationResponseJSON, AuthenticationResponseJSON,
@@ -36,11 +37,14 @@ class FakeVerifier implements IWebAuthnVerifier {
   }
 }
 
+// The store of the running test; the responses below answer its last challenge.
+let challengeStore: RecordingChallengeStore;
+
 function mkRegistrationResponse(): RegistrationResponseJSON {
   return {
     id: "cred-1", rawId: "cred-1", type: "public-key",
     response: {
-      clientDataJSON: "client-data-b64",
+      clientDataJSON: challengeStore.answer(),
       attestationObject: "attestation-b64",
     },
   };
@@ -50,7 +54,7 @@ function mkAuthResponse(id: string): AuthenticationResponseJSON {
   return {
     id, rawId: id, type: "public-key",
     response: {
-      clientDataJSON: "client-data-b64",
+      clientDataJSON: challengeStore.answer(),
       authenticatorData: "auth-data-b64",
       signature: "sig-b64",
     },
@@ -58,13 +62,12 @@ function mkAuthResponse(id: string): AuthenticationResponseJSON {
 }
 
 describe("WebAuthnCore", () => {
-  let challengeStore: InMemoryChallengeStore;
   let credentialStore: InMemoryCredentialStore;
   let verifier: FakeVerifier;
   let core: WebAuthnCore;
 
   beforeEach(() => {
-    challengeStore = new InMemoryChallengeStore();
+    challengeStore = new RecordingChallengeStore();
     credentialStore = new InMemoryCredentialStore();
     verifier = new FakeVerifier();
     core = new WebAuthnCore({
@@ -93,7 +96,7 @@ describe("WebAuthnCore", () => {
 
     it("throws when required options are missing", () => {
       expect(() => new WebAuthnCore(undefined as any)).toThrow(/options is required/);
-      const base = { rpId: "x", rpName: "x", origin: "x", challengeStore, credentialStore, verifier };
+      const base = { rpId: "x", rpName: "x", origin: "https://x", challengeStore, credentialStore, verifier };
       expect(() => new WebAuthnCore({ ...base, rpId: "" } as any)).toThrow(/rpId/);
       expect(() => new WebAuthnCore({ ...base, rpName: "" } as any)).toThrow(/rpName/);
       expect(() => new WebAuthnCore({ ...base, origin: "" } as any)).toThrow(/origin/);
@@ -110,7 +113,7 @@ describe("WebAuthnCore", () => {
       // cryptic "no origin matched" error — well after a real user has
       // already kicked off a ceremony. Reject at construction so the
       // misconfiguration surfaces immediately to the operator.
-      const base = { rpId: "x", rpName: "x", origin: "x", challengeStore, credentialStore, verifier };
+      const base = { rpId: "x", rpName: "x", origin: "https://x", challengeStore, credentialStore, verifier };
       expect(() => new WebAuthnCore({ ...base, origin: [] } as any)).toThrow(/non-empty/);
       expect(() => new WebAuthnCore({ ...base, origin: [""] } as any)).toThrow(/non-empty/);
       expect(() => new WebAuthnCore({ ...base, origin: ["https://x", ""] } as any)).toThrow(/non-empty/);
@@ -148,8 +151,8 @@ describe("WebAuthnCore", () => {
       expect(options.pubKeyCredParams.some(p => p.alg === -7)).toBe(true);
       expect(options.authenticatorSelection?.userVerification).toBe("preferred");
 
-      // Challenge persisted with the same sessionId and register mode.
-      const slot = await challengeStore.take("session-1");
+      // Challenge persisted under the session and the challenge itself.
+      const slot = await challengeStore.take(`session-1:${options.challenge}`);
       expect(slot).not.toBeNull();
       expect(slot!.challenge).toBe(options.challenge);
       expect(slot!.mode).toBe("register");
@@ -280,25 +283,34 @@ describe("WebAuthnCore", () => {
     it("surfaces verifier errors and lands in error state", async () => {
       await seedRegChallenge();
       verifier.regError = new Error("bad attestation");
-      await expect(core.verifyRegistration("s1", mkRegistrationResponse())).rejects.toThrow("bad attestation");
+      const thrown: any = await core.verifyRegistration("s1", mkRegistrationResponse()).catch((e) => e);
+      // A verdict on the response: one fixed wording, the verifier's own
+      // message only as `cause`.
+      expect(thrown.message).toMatch(/registration could not be verified/);
+      expect(thrown.clientVisible).toBe(true);
+      expect(thrown.cause).toBe(verifier.regError);
       expect(core.status).toBe("error");
-      expect(core.error?.message).toMatch(/bad attestation/);
+      expect((core.error as any).cause).toBe(verifier.regError);
     });
 
     it("attaches a JSON serializer to surfaced errors", async () => {
       await seedRegChallenge();
       verifier.regError = new Error("bad attestation");
-      await expect(core.verifyRegistration("s1", mkRegistrationResponse())).rejects.toThrow("bad attestation");
-      expect(core.error?.toJSON?.()).toMatchObject({ name: "Error", message: "bad attestation" });
+      await expect(core.verifyRegistration("s1", mkRegistrationResponse())).rejects.toThrow(/could not be verified/);
+      const json = (core.error as any).toJSON();
+      expect(json).toMatchObject({ name: "Error", message: expect.stringMatching(/could not be verified/) });
+      // What the fixed wording hides must not travel with the envelope either.
+      expect(JSON.stringify({ ...json, stack: "" })).not.toMatch(/bad attestation/);
     });
 
     it("serializes surfaced errors even when the stack is absent", async () => {
       await seedRegChallenge();
-      const err = new Error("bad attestation");
+      // An error with a `.status` is not a verdict, so it surfaces as it is.
+      const err = Object.assign(new Error("KMS unreachable"), { status: 503 });
       (err as any).stack = "";
       verifier.regError = err;
-      await expect(core.verifyRegistration("s1", mkRegistrationResponse())).rejects.toThrow("bad attestation");
-      expect(core.error?.toJSON?.()).toEqual({ name: "Error", message: "bad attestation" });
+      await expect(core.verifyRegistration("s1", mkRegistrationResponse())).rejects.toBe(err);
+      expect((core.error as any).toJSON()).toEqual({ name: "Error", message: "KMS unreachable" });
     });
 
     it("preserves the clientVisible marker on the wrapped core.error (regression)", async () => {
@@ -363,7 +375,7 @@ describe("WebAuthnCore", () => {
       const response: RegistrationResponseJSON = {
         ...mkRegistrationResponse(),
         response: {
-          clientDataJSON: "c", attestationObject: "a",
+          clientDataJSON: challengeStore.answer(), attestationObject: "a",
           transports: ["internal", "hybrid"],
         },
       };
@@ -418,7 +430,7 @@ describe("WebAuthnCore", () => {
     });
 
     it("rejects registration slots missing userId", async () => {
-      await challengeStore.put("s1", {
+      await challengeStore.put("s1:c", {
         challenge: "c",
         mode: "register",
         createdAt: Date.now(),
@@ -456,8 +468,8 @@ describe("WebAuthnCore", () => {
     });
 
     it("binds userId into the challenge slot when targeted", async () => {
-      await core.createAuthenticationChallenge("s1", "u1");
-      const slot = await challengeStore.take("s1");
+      const options = await core.createAuthenticationChallenge("s1", "u1");
+      const slot = await challengeStore.take(`s1:${options.challenge}`);
       expect(slot?.userId).toBe("u1");
       expect(slot?.mode).toBe("authenticate");
     });
@@ -638,7 +650,11 @@ describe("WebAuthnCore", () => {
     it("surfaces verifier errors and lands in error state", async () => {
       await seedCredentialAndChallenge();
       verifier.authError = new Error("bad signature");
-      await expect(core.verifyAuthentication("s1", mkAuthResponse("cred-1"))).rejects.toThrow("bad signature");
+      const thrown: any = await core.verifyAuthentication("s1", mkAuthResponse("cred-1")).catch((e) => e);
+      // The same wording as an unknown credential: a caller who knows the id
+      // but not the key must not learn that the id is registered.
+      expect(thrown.message).toMatch(/not recognized for this session/);
+      expect(thrown.cause).toBe(verifier.authError);
       expect(core.status).toBe("error");
     });
 
@@ -825,6 +841,200 @@ describe("WebAuthnCore", () => {
       expect(core.credentialId).toBe("cred-1");
       await core.createAuthenticationChallenge("s2");
       expect(core.credentialId).toBe("");
+    });
+  });
+
+  describe("one slot for each challenge", () => {
+    const user = { id: "u", name: "n", displayName: "d" };
+
+    it("lets two ceremonies of one session finish, in either order", async () => {
+      await credentialStore.put({ credentialId: "cred-9", userId: "u", publicKey: "pk", counter: 0, createdAt: 1 });
+      const registration = await core.createRegistrationChallenge("s1", user);
+      const signIn = await core.createAuthenticationChallenge("s1");
+
+      await core.verifyRegistration("s1", {
+        ...mkRegistrationResponse(),
+        response: { clientDataJSON: clientData(registration.challenge), attestationObject: "a" },
+      });
+      await core.verifyAuthentication("s1", {
+        ...mkAuthResponse("cred-9"),
+        response: { clientDataJSON: clientData(signIn.challenge), authenticatorData: "a", signature: "s" },
+      });
+      expect(core.status).toBe("completed");
+    });
+
+    it("does not let another session answer a challenge, and leaves it to its own", async () => {
+      await core.createRegistrationChallenge("s1", user);
+      await expect(core.verifyRegistration("s2", mkRegistrationResponse())).rejects.toThrow(/no active challenge/);
+      await expect(core.verifyRegistration("s1", mkRegistrationResponse())).resolves.toMatchObject({ userId: "u" });
+    });
+
+    it.each([
+      ["not JSON", "bm90LWpzb24"],
+      ["without a challenge", "e30"],
+      ["missing", undefined],
+    ])("refuses client data that is %s, without touching the store", async (_name, clientDataJSON) => {
+      await core.createRegistrationChallenge("s1", user);
+      const good = mkRegistrationResponse();
+      await expect(core.verifyRegistration("s1", {
+        ...good, response: { ...good.response, clientDataJSON: clientDataJSON as any },
+      })).rejects.toThrow(/not readable client data/);
+      await expect(core.verifyRegistration("s1", good)).resolves.toBeTruthy();
+    });
+
+    it("refuses a cross-origin iframe unless it is allowed", async () => {
+      await core.createRegistrationChallenge("s1", user);
+      const embedded = () => {
+        const r = mkRegistrationResponse();
+        return { ...r, response: { ...r.response, clientDataJSON: challengeStore.answer({ crossOrigin: true }) } };
+      };
+      await expect(core.verifyRegistration("s1", embedded())).rejects.toThrow(/cross-origin iframe/);
+
+      const open = new WebAuthnCore({
+        rpId: "example.com", rpName: "Example", origin: "https://example.com",
+        challengeStore, credentialStore, verifier, allowCrossOrigin: true,
+      });
+      await open.createRegistrationChallenge("s1", user);
+      await expect(open.verifyRegistration("s1", embedded())).resolves.toBeTruthy();
+    });
+  });
+
+  describe("configuration is checked at construction", () => {
+    const build = (extra: Record<string, unknown>) => () => new WebAuthnCore({
+      rpId: "example.com", rpName: "Example", origin: "https://example.com",
+      challengeStore, credentialStore, verifier, ...extra,
+    } as any);
+
+    it.each([
+      ["userVerification", "Required"], ["userVerification", "require"], ["userVerification", true],
+      ["attestation", "Direct"], ["residentKey", "yes"],
+    ])("refuses %s: %s", (name, value) => {
+      expect(build({ [name]: value })).toThrow(new RegExp(name));
+    });
+
+    it.each([
+      "https://example.com/", "https://EXAMPLE.com", "https://example.com/login",
+      "https://example.com:443", "example.com", "localhost:3000",
+    ])("refuses the origin %s", (origin) => {
+      expect(build({ origin })).toThrow(/options\.origin/);
+      expect(build({ origin: ["https://example.com", origin] })).toThrow(/options\.origin/);
+    });
+
+    it("accepts several origins, a port, and the origin of an Android app", () => {
+      expect(build({ origin: ["https://example.com", "http://localhost:3000", "android:apk-key-hash:abc-_123"] })).not.toThrow();
+    });
+
+    it.each(["https://example.com", "example.com:8443", "example.com/login"])("refuses the rpId %s", (rpId) => {
+      expect(build({ rpId })).toThrow(/options\.rpId/);
+    });
+  });
+
+  describe("option blob", () => {
+    const user = { id: "u", name: "n", displayName: "d" };
+    const build = (extra: Record<string, unknown>) => new WebAuthnCore({
+      rpId: "example.com", rpName: "Example", origin: "https://example.com",
+      challengeStore, credentialStore, verifier, ...extra,
+    });
+
+    it("requires a discoverable credential by default, since sign-in is usernameless by default", async () => {
+      const blob = await core.createRegistrationChallenge("s1", user);
+      expect(blob.authenticatorSelection).toMatchObject({ residentKey: "required", requireResidentKey: true });
+      const loose = await build({ residentKey: "preferred" }).createRegistrationChallenge("s1", user);
+      expect(loose.authenticatorSelection?.residentKey).toBe("preferred");
+      expect(loose.authenticatorSelection).not.toHaveProperty("requireResidentKey");
+    });
+
+    it("does not let the prompt outlive the challenge", async () => {
+      const short = build({ timeout: 60_000, challengeTtlMs: 10_000 });
+      expect((await short.createRegistrationChallenge("s1", user)).timeout).toBe(10_000);
+      expect((await short.createAuthenticationChallenge("s1")).timeout).toBe(10_000);
+      expect((await core.createAuthenticationChallenge("s1")).timeout).toBe(60_000);
+    });
+
+    it("hands the attestation preference to the verifier, which alone can judge the answer", async () => {
+      const direct = build({ attestation: "direct" });
+      await direct.createRegistrationChallenge("s1", user);
+      await direct.verifyRegistration("s1", mkRegistrationResponse());
+      expect(verifier.regCalls[0].attestation).toBe("direct");
+    });
+  });
+
+  describe("refused by the Core, or not decided", () => {
+    const user = { id: "u", name: "n", displayName: "d" };
+    const seed = (counter = 5) => credentialStore.put({
+      credentialId: "cred-1", userId: "user-42", publicKey: "pk", counter, createdAt: 1,
+    });
+
+    it("keeps the reason behind the generic wording as cause", async () => {
+      await seed();
+      await core.createAuthenticationChallenge("s1");
+      const unknown: any = await core.verifyAuthentication("s1", mkAuthResponse("nope")).catch((e) => e);
+      await core.createAuthenticationChallenge("s1", "somebody");
+      const foreign: any = await core.verifyAuthentication("s1", mkAuthResponse("cred-1")).catch((e) => e);
+      expect(unknown.message).toBe(foreign.message);
+      expect(unknown.cause.message).toMatch(/unknown credential nope/);
+      expect(foreign.cause.message).toMatch(/belongs to user user-42.*issued for somebody/);
+      expect((core.error as any).cause).toBe(foreign.cause);
+    });
+
+    it.each(["take", "getById"])("reports a failing %s as the server's failure", async (method) => {
+      await core.createAuthenticationChallenge("s1");
+      const down = new Error("ECONNREFUSED");
+      (method === "take" ? challengeStore as any : credentialStore as any)[method] = async () => { throw down; };
+      const thrown: any = await core.verifyAuthentication("s1", mkAuthResponse("cred-1")).catch((e) => e);
+      expect(thrown).toBe(down);
+      expect(thrown.clientVisible).toBeUndefined();
+      expect(core.status).toBe("error");
+    });
+
+    it.each([undefined, NaN, "7", -1, 1.5])("does not store the counter %s a verifier returned", async (newCounter) => {
+      await seed();
+      await core.createAuthenticationChallenge("s1");
+      verifier.nextAuth = { credentialId: "cred-1", newCounter: newCounter as any };
+      const thrown: any = await core.verifyAuthentication("s1", mkAuthResponse("cred-1")).catch((e) => e);
+      expect(thrown.message).toMatch(/invalid newCounter/);
+      expect(thrown.clientVisible).toBeUndefined();
+      expect((await credentialStore.getById("cred-1"))!.counter).toBe(5);
+    });
+
+    it("refuses the second of two assertions that raced with the same counter", async () => {
+      await seed();
+      const a = await core.createAuthenticationChallenge("s1");
+      const b = await core.createAuthenticationChallenge("s2");
+      verifier.nextAuth = { credentialId: "cred-1", newCounter: 6 };
+      const answer = (challenge: string) => ({
+        ...mkAuthResponse("cred-1"),
+        response: { clientDataJSON: clientData(challenge), authenticatorData: "a", signature: "s" },
+      });
+      const results = await Promise.allSettled([
+        core.verifyAuthentication("s1", answer(a.challenge)),
+        core.verifyAuthentication("s2", answer(b.challenge)),
+      ]);
+      expect(results.map((r) => r.status).sort()).toEqual(["fulfilled", "rejected"]);
+      expect((results.find((r) => r.status === "rejected") as PromiseRejectedResult).reason.message).toMatch(/cloned credential/);
+    });
+
+    it("keeps a credential with its first owner when two users register it at once", async () => {
+      const a = await core.createRegistrationChallenge("s1", { ...user, id: "alice" });
+      const b = await core.createRegistrationChallenge("s2", { ...user, id: "bob" });
+      const answer = (challenge: string) => ({
+        ...mkRegistrationResponse(), response: { clientDataJSON: clientData(challenge), attestationObject: "a" },
+      });
+      const results = await Promise.allSettled([
+        core.verifyRegistration("s1", answer(a.challenge)),
+        core.verifyRegistration("s2", answer(b.challenge)),
+      ]);
+      expect(results.map((r) => r.status)).toEqual(["fulfilled", "rejected"]);
+      expect((await credentialStore.getById("cred-1"))!.userId).toBe("alice");
+    });
+
+    it("refuses a credential id of more than 1023 bytes", async () => {
+      await core.createRegistrationChallenge("s1", user);
+      verifier.nextReg = { credentialId: "A".repeat(1364), publicKey: "pk", counter: 0 };
+      await expect(core.verifyRegistration("s1", mkRegistrationResponse())).resolves.toBeTruthy();
+      await core.createRegistrationChallenge("s1", user);
+      verifier.nextReg = { credentialId: "A".repeat(1365), publicKey: "pk", counter: 0 };
+      await expect(core.verifyRegistration("s1", mkRegistrationResponse())).rejects.toThrow(/longer than 1023 bytes/);
     });
   });
 });

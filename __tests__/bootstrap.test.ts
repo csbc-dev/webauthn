@@ -1,4 +1,4 @@
-import { describe, it, expect, afterEach } from "vitest";
+import { describe, it, expect, afterEach, vi } from "vitest";
 import { bootstrapWebAuthn } from "../src/bootstrapWebAuthn";
 import { registerComponents } from "../src/registerComponents";
 import { setConfig, getConfig, config } from "../src/config";
@@ -37,6 +37,17 @@ describe("bootstrap + registration", () => {
     registerComponents();
     registerComponents();
     expect(customElements.get("passkey-auth")).toBeDefined();
+  });
+
+  it("says so when another tag is asked for after the registration", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    bootstrapWebAuthn();
+    expect(warn).not.toHaveBeenCalled();
+    bootstrapWebAuthn({ tagNames: { webauthn: "late-passkey" } });
+    expect(customElements.get("late-passkey")).toBeUndefined();
+    expect(warn).toHaveBeenCalledOnce();
+    expect(warn.mock.calls[0][0]).toMatch(/<passkey-auth> is already registered.*<late-passkey> is not defined/);
+    warn.mockRestore();
   });
 
   it("setConfig updates the live config read by callers", () => {

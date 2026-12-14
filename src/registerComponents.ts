@@ -20,7 +20,16 @@ export function registerComponents(): void {
   const ce = customElements as CustomElementRegistry & {
     getName?: (ctor: CustomElementConstructor) => string | null;
   };
-  if (typeof ce.getName === "function" && ce.getName(WebAuthn)) {
+  const registered = typeof ce.getName === "function" ? ce.getName(WebAuthn) : null;
+  if (registered) {
+    // Not an error, so that two bootstraps can coexist, but a page that asks
+    // for another tag now would wait for an element that never comes to life.
+    if (registered !== config.tagNames.webauthn) {
+      console.warn(
+        `[@csbc-dev/webauthn] <${registered}> is already registered; ` +
+        `<${config.tagNames.webauthn}> is not defined. Set the tag name before the first bootstrap.`,
+      );
+    }
     return;
   }
   if (!customElements.get(config.tagNames.webauthn)) {

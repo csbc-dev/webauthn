@@ -36,6 +36,7 @@ import { InMemoryCredentialStore } from "../src/stores/InMemoryCredentialStore";
 import { createWebAuthnHandlers, type WebAuthnHandlers } from "../src/server/createWebAuthnHandlers";
 import { HttpError } from "../src/server/HttpError";
 import { encode, decode } from "../src/codec/base64url";
+import { clientData } from "./fixtures";
 import {
   IWebAuthnVerifier, VerifiedRegistration, VerifiedAuthentication, WebAuthnUser,
 } from "../src/types";
@@ -122,7 +123,7 @@ class StubAuthenticator {
       authenticatorAttachment: "platform",
       getClientExtensionResults: () => ({}),
       response: {
-        clientDataJSON: new Uint8Array([0x01]).buffer,
+        clientDataJSON: decode(clientData(encode(args.publicKey!.challenge as Uint8Array))).buffer,
         attestationObject: new Uint8Array([0x02]).buffer,
         getTransports: () => ["internal"],
       },
@@ -148,7 +149,7 @@ class StubAuthenticator {
       authenticatorAttachment: "platform",
       getClientExtensionResults: () => ({}),
       response: {
-        clientDataJSON: new Uint8Array([0x03]).buffer,
+        clientDataJSON: decode(clientData(encode(args.publicKey!.challenge as Uint8Array))).buffer,
         authenticatorData: new Uint8Array([0x04]).buffer,
         signature: new Uint8Array([0x05]).buffer,
         userHandle: new TextEncoder().encode(entry.userId).buffer,
@@ -245,7 +246,7 @@ function makeHarness(opts: HarnessOptions = {}): Harness {
       : undefined,
     normalizeRegistrationUser: opts.normalizeRegistrationUser
       ? async (req, p) => { hookLog.push("normalizeRegistrationUser"); return opts.normalizeRegistrationUser!(req, p); }
-      : undefined,
+      : (_req, p) => p, // registration is refused without the hook
     listExistingCredentials: opts.listExistingCredentials
       ? async (req, id) => { hookLog.push(`listExistingCredentials(${id})`); return opts.listExistingCredentials!(req, id); }
       : undefined,
@@ -394,6 +395,10 @@ describe("integration: real Core + handlers + Shell", () => {
       const neverResolves = new Promise<never>(() => {});
       stubCredentials({ create: () => neverResolves, get: () => neverResolves });
 
+      const issued: string[] = [];
+      const put = h.challengeStore.put.bind(h.challengeStore);
+      h.challengeStore.put = (key, slot) => { issued.push(slot.challenge); return put(key, slot); };
+
       // Capture only the challenge response, then abort the Shell.
       shellA.start().catch(() => {});
       // Wait for the challenge fetch to land in the store.
@@ -401,9 +406,9 @@ describe("integration: real Core + handlers + Shell", () => {
       shellA.abort();
       shellA.remove();
 
-      // Forge a verify call from session B using the credential the
-      // Stub authenticator would have produced. Since session B has no
-      // slot, the Core rejects with "no active challenge".
+      // Forge a verify call from session B that answers session A's
+      // challenge. The slot belongs to A, so for B there is none.
+      expect(issued).toHaveLength(1);
       const verifyResp = await h.handlers.verify(new Request("https://example.com/verify", {
         method: "POST",
         headers: { "content-type": "application/json", "x-session-id": "session-B" },
@@ -411,7 +416,7 @@ describe("integration: real Core + handlers + Shell", () => {
           mode: "register",
           credential: {
             id: "forged", rawId: "forged", type: "public-key",
-            response: { clientDataJSON: "x", attestationObject: "y" },
+            response: { clientDataJSON: clientData(issued[0]), attestationObject: "y" },
           },
         }),
       }));
