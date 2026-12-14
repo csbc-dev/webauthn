@@ -8,6 +8,9 @@ export class InMemoryCredentialStore implements ICredentialStore {
   private _byId: Map<string, CredentialRecord> = new Map();
 
   async put(record: CredentialRecord): Promise<void> {
+    if (this._byId.has(record.credentialId)) {
+      throw new Error("[@csbc-dev/webauthn] a credential with this id is already stored.");
+    }
     this._byId.set(record.credentialId, { ...record });
   }
 
@@ -24,8 +27,12 @@ export class InMemoryCredentialStore implements ICredentialStore {
     return out;
   }
 
-  async updateCounter(credentialId: string, counter: number): Promise<void> {
+  async updateCounter(credentialId: string, counter: number): Promise<boolean> {
     const r = this._byId.get(credentialId);
-    if (r) r.counter = counter;
+    if (!r) return true;
+    // 0: the authenticator does not count, so there is nothing to compare.
+    if (counter !== 0 && r.counter >= counter) return false;
+    r.counter = counter;
+    return true;
   }
 }

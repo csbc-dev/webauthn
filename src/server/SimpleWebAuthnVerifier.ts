@@ -252,6 +252,9 @@ async function _loadServer(): Promise<any> {
     // @ts-ignore — optional peer dep; may not be installed
     return await import("@simplewebauthn/server");
   } catch (e: any) {
-    throw _classifyImportError(e);
+    // The verifier cannot run, which is not the client's doing: `status` tells
+    // the Core that this is not a verdict on the response, and
+    // `clientVisible: false` keeps the installation detail off the wire.
+    throw Object.assign(_classifyImportError(e), { status: 500, clientVisible: false });
   }
 }

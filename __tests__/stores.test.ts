@@ -136,6 +136,27 @@ describe("InMemoryCredentialStore", () => {
   it("updateCounter on unknown id is a no-op", async () => {
     // Should not throw. This matches the contract of a store that trusts its
     // caller — the Core always loads the record before calling this.
-    await expect(store.updateCounter("nope", 1)).resolves.toBeUndefined();
+    await expect(store.updateCounter("nope", 1)).resolves.toBe(true);
+    expect(await store.getById("nope")).toBeNull();
+  });
+
+  it("updateCounter answers false when the stored counter is not lower", async () => {
+    await store.put(rec({ counter: 5 }));
+    expect(await store.updateCounter("c1", 6)).toBe(true);
+    expect(await store.updateCounter("c1", 6)).toBe(false);
+    expect(await store.updateCounter("c1", 4)).toBe(false);
+    expect((await store.getById("c1"))?.counter).toBe(6);
+  });
+
+  it("updateCounter accepts 0 again and again (an authenticator that does not count)", async () => {
+    await store.put(rec({ counter: 0 }));
+    expect(await store.updateCounter("c1", 0)).toBe(true);
+    expect(await store.updateCounter("c1", 0)).toBe(true);
+  });
+
+  it("put does not overwrite a stored credential", async () => {
+    await store.put(rec({ userId: "alice" }));
+    await expect(store.put(rec({ userId: "bob" }))).rejects.toThrow(/already stored/);
+    expect((await store.getById("c1"))?.userId).toBe("alice");
   });
 });

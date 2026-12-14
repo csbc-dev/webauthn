@@ -14,10 +14,10 @@ const DEFAULT_SWEEP_TTL_MS = 5 * 60_000;
  * atomic across instances.
  *
  * `take()` is consume-once: reading the slot also removes it. Concurrent
- * verify attempts for the same sessionId see at most one slot, which is
+ * verify attempts for the same key see at most one slot, which is
  * the anti-replay invariant WebAuthn relies on.
  *
- * Memory management: abandoned slots (a session that never verified)
+ * Memory management: abandoned slots (a ceremony that never verified)
  * used to accumulate forever because `take()` was the only removal
  * path. `put()` now opportunistically sweeps expired entries — bounded
  * work proportional to the current map size, amortized across insert
@@ -55,15 +55,15 @@ export class InMemoryChallengeStore implements IChallengeStore {
     this._sweepTtlMs = sweepTtlMs;
   }
 
-  async put(sessionId: string, slot: ChallengeSlot): Promise<void> {
+  async put(key: string, slot: ChallengeSlot): Promise<void> {
     this._sweepExpired();
-    this._slots.set(sessionId, slot);
+    this._slots.set(key, slot);
   }
 
-  async take(sessionId: string): Promise<ChallengeSlot | null> {
-    const slot = this._slots.get(sessionId);
+  async take(key: string): Promise<ChallengeSlot | null> {
+    const slot = this._slots.get(key);
     if (!slot) return null;
-    this._slots.delete(sessionId);
+    this._slots.delete(key);
     return slot;
   }
 
@@ -75,8 +75,8 @@ export class InMemoryChallengeStore implements IChallengeStore {
 
   private _sweepExpired(): void {
     const cutoff = Date.now() - this._sweepTtlMs;
-    for (const [sessionId, slot] of this._slots) {
-      if (slot.createdAt < cutoff) this._slots.delete(sessionId);
+    for (const [key, slot] of this._slots) {
+      if (slot.createdAt < cutoff) this._slots.delete(key);
     }
   }
 }

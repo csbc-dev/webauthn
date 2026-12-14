@@ -108,6 +108,18 @@ const handlers = createWebAuthnHandlers(core, {
   // client-supplied id is a user-enumeration vector in production — gate it
   // behind a prior "username submitted" step. Fine for a local demo.
   resolveAuthenticationUserId: (_req, requestedUserId) => requestedUserId ?? null,
+
+  // A verified sign-in. A REAL app starts its own session here, under a new
+  // session id, and returns the cookie; the handlers sign nobody in.
+  onAuthenticated: (_req, { userId }) => {
+    console.log(`[backend] ${userId} signed in with a passkey`);
+  },
+
+  // Answers to the browser are deliberately vague ("verify failed"). The
+  // reason is here, and `cause` says why a response was refused.
+  onError: (error, { endpoint, status }) => {
+    console.error(`[backend] ${endpoint} ${status}:`, error?.message, error?.cause ? `(${error.cause.message})` : "");
+  },
 });
 
 // ---------------------------------------------------------------------------

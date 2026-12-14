@@ -1,8 +1,10 @@
-import { describe, it, expect, beforeEach } from "vitest";
+import { describe, it, expect, beforeEach, vi } from "vitest";
 import { WebAuthnCore } from "../src/core/WebAuthnCore";
-import { InMemoryChallengeStore } from "../src/stores/InMemoryChallengeStore";
 import { InMemoryCredentialStore } from "../src/stores/InMemoryCredentialStore";
-import { createWebAuthnHandlers } from "../src/server/createWebAuthnHandlers";
+import {
+  createWebAuthnHandlers as create, type CreateWebAuthnHandlersOptions,
+} from "../src/server/createWebAuthnHandlers";
+import { RecordingChallengeStore } from "./fixtures";
 import { HttpError } from "../src/server/HttpError";
 import { decode } from "../src/codec/base64url";
 import {
@@ -20,12 +22,23 @@ class FakeVerifier implements IWebAuthnVerifier {
   async verifyAuthentication() { return this.nextAuth; }
 }
 
+/** Registration needs a hook that decides whose account it is. Most tests here
+ *  are about something else and take the proposed user. */
+function createWebAuthnHandlers(core: WebAuthnCore, options: CreateWebAuthnHandlersOptions) {
+  return create(core, { normalizeRegistrationUser: (_req, proposed) => proposed, ...options });
+}
+
+// The challenge store of the running test; `issued.answer()` is client data
+// for the last challenge.
+let issued: RecordingChallengeStore;
+
 function mkCore() {
+  issued = new RecordingChallengeStore();
   return new WebAuthnCore({
     rpId: "example.com",
     rpName: "Example",
     origin: "https://example.com",
-    challengeStore: new InMemoryChallengeStore(),
+    challengeStore: issued,
     credentialStore: new InMemoryCredentialStore(),
     verifier: new FakeVerifier(),
   });
@@ -151,7 +164,7 @@ describe("createWebAuthnHandlers", () => {
         mode: "register",
         credential: {
           id: "cred-1", rawId: "cred-1", type: "public-key",
-          response: { clientDataJSON: "c", attestationObject: "a" },
+          response: { clientDataJSON: issued.answer(), attestationObject: "a" },
         },
       }));
       expect(res.status).toBe(200);
@@ -173,7 +186,7 @@ describe("createWebAuthnHandlers", () => {
         mode: "register",
         credential: {
           id: "cred-1", rawId: "cred-1", type: "public-key",
-          response: { clientDataJSON: "c", attestationObject: "a" },
+          response: { clientDataJSON: issued.answer(), attestationObject: "a" },
         },
       }));
       await handlers.challenge(postJson("https://x/c", { mode: "authenticate" }));
@@ -181,7 +194,7 @@ describe("createWebAuthnHandlers", () => {
         mode: "authenticate",
         credential: {
           id: "cred-1", rawId: "cred-1", type: "public-key",
-          response: { clientDataJSON: "c", authenticatorData: "a", signature: "s" },
+          response: { clientDataJSON: issued.answer(), authenticatorData: "a", signature: "s" },
         },
       }));
       expect(res.status).toBe(200);
@@ -198,7 +211,7 @@ describe("createWebAuthnHandlers", () => {
       // Core (the shape check would otherwise reject clientDataJSON="").
       const res = await handlers.verify(postJson("https://x/v", {
         mode: "register",
-        credential: { id: "c", rawId: "c", type: "public-key", response: { clientDataJSON: "Yw", attestationObject: "YQ" } },
+        credential: { id: "c", rawId: "c", type: "public-key", response: { clientDataJSON: issued.answer(), attestationObject: "YQ" } },
       }));
       expect(res.status).toBe(400);
       const body = await res.json();
@@ -252,7 +265,7 @@ describe("createWebAuthnHandlers", () => {
           mode: "register",
           credential: {
             rawId: "cred-1", type: "public-key",
-            response: { clientDataJSON: "Yw", attestationObject: "YQ" },
+            response: { clientDataJSON: issued.answer(), attestationObject: "YQ" },
           },
         }));
         expect(res.status).toBe(400);
@@ -265,7 +278,7 @@ describe("createWebAuthnHandlers", () => {
           mode: "register",
           credential: {
             id: "has@invalid.char", rawId: "cred-1", type: "public-key",
-            response: { clientDataJSON: "Yw", attestationObject: "YQ" },
+            response: { clientDataJSON: issued.answer(), attestationObject: "YQ" },
           },
         }));
         expect(res.status).toBe(400);
@@ -278,7 +291,7 @@ describe("createWebAuthnHandlers", () => {
           mode: "register",
           credential: {
             id: "cred-1", rawId: "cred-1", type: "something-else",
-            response: { clientDataJSON: "Yw", attestationObject: "YQ" },
+            response: { clientDataJSON: issued.answer(), attestationObject: "YQ" },
           },
         }));
         expect(res.status).toBe(400);
@@ -300,7 +313,7 @@ describe("createWebAuthnHandlers", () => {
           mode: "register",
           credential: {
             id: "cred-1", rawId: "cred-1", type: "public-key",
-            response: { clientDataJSON: "Yw" },
+            response: { clientDataJSON: issued.answer() },
           },
         }));
         expect(res.status).toBe(400);
@@ -313,7 +326,7 @@ describe("createWebAuthnHandlers", () => {
           mode: "authenticate",
           credential: {
             id: "cred-1", rawId: "cred-1", type: "public-key",
-            response: { clientDataJSON: "Yw", signature: "YQ" },
+            response: { clientDataJSON: issued.answer(), signature: "YQ" },
           },
         }));
         expect(res.status).toBe(400);
@@ -326,7 +339,7 @@ describe("createWebAuthnHandlers", () => {
           mode: "authenticate",
           credential: {
             id: "cred-1", rawId: "cred-1", type: "public-key",
-            response: { clientDataJSON: "Yw", authenticatorData: "YQ" },
+            response: { clientDataJSON: issued.answer(), authenticatorData: "YQ" },
           },
         }));
         expect(res.status).toBe(400);
@@ -352,7 +365,7 @@ describe("createWebAuthnHandlers", () => {
           mode: "register",
           credential: {
             id: "cred-1", rawId: "cred-1", type: "public-key",
-            response: { clientDataJSON: "Yw", attestationObject: "YQ" },
+            response: { clientDataJSON: issued.answer(), attestationObject: "YQ" },
           },
         }));
         expect(good.status).toBe(200);
@@ -496,7 +509,7 @@ describe("createWebAuthnHandlers", () => {
         mode: "register",
         credential: {
           id: "cred-1", rawId: "cred-1", type: "public-key",
-          response: { clientDataJSON: "c", attestationObject: "a" },
+          response: { clientDataJSON: issued.answer(), attestationObject: "a" },
         },
       }));
       expect(res.status).toBe(403);
@@ -529,7 +542,7 @@ describe("createWebAuthnHandlers", () => {
         mode: "register",
         credential: {
           id: "cred-1", rawId: "cred-1", type: "public-key",
-          response: { clientDataJSON: "c", attestationObject: "a" },
+          response: { clientDataJSON: issued.answer(), attestationObject: "a" },
         },
       }));
       expect(res.status).toBe(500);
@@ -551,7 +564,7 @@ describe("createWebAuthnHandlers", () => {
         mode: "authenticate",
         credential: {
           id: "missing-cred", rawId: "missing-cred", type: "public-key",
-          response: { clientDataJSON: "c", authenticatorData: "a", signature: "s" },
+          response: { clientDataJSON: issued.answer(), authenticatorData: "a", signature: "s" },
         },
       }));
       expect(res.status).toBe(400);
@@ -575,7 +588,7 @@ describe("createWebAuthnHandlers", () => {
         mode: "register",
         credential: {
           id: "cred-1", rawId: "cred-1", type: "public-key",
-          response: { clientDataJSON: "c", attestationObject: "a" },
+          response: { clientDataJSON: issued.answer(), attestationObject: "a" },
         },
       }));
       const body = await res.json();
@@ -597,7 +610,7 @@ describe("createWebAuthnHandlers", () => {
         mode: "register",
         credential: {
           id: "cred-1", rawId: "cred-1", type: "public-key",
-          response: { clientDataJSON: "c", attestationObject: "a" },
+          response: { clientDataJSON: issued.answer(), attestationObject: "a" },
         },
       }));
       expect(res.status).toBe(500);
@@ -609,7 +622,7 @@ describe("createWebAuthnHandlers", () => {
         mode: "authenticate",
         credential: {
           id: "cred-1", rawId: "cred-1", type: "public-key",
-          response: { clientDataJSON: "c", authenticatorData: "a", signature: "s" },
+          response: { clientDataJSON: issued.answer(), authenticatorData: "a", signature: "s" },
         },
       }));
       expect(res.status).toBe(401);
@@ -622,7 +635,7 @@ describe("createWebAuthnHandlers", () => {
         mode: "authenticate",
         credential: {
           id: "cred-1", rawId: "cred-1", type: "public-key",
-          response: { clientDataJSON: "c", authenticatorData: "a", signature: "s" },
+          response: { clientDataJSON: issued.answer(), authenticatorData: "a", signature: "s" },
         },
       }));
       expect(res.status).toBe(401);
@@ -639,7 +652,7 @@ describe("createWebAuthnHandlers", () => {
         mode: "register",
         credential: {
           id: "cred-1", rawId: "cred-1", type: "public-key",
-          response: { clientDataJSON: "c", attestationObject: "a" },
+          response: { clientDataJSON: issued.answer(), attestationObject: "a" },
         },
       }));
       await handlers.challenge(postJson("https://x/c", { mode: "authenticate" }));
@@ -647,7 +660,7 @@ describe("createWebAuthnHandlers", () => {
         mode: "authenticate",
         credential: {
           id: "cred-1", rawId: "cred-1", type: "public-key",
-          response: { clientDataJSON: "c", authenticatorData: "a", signature: "s" },
+          response: { clientDataJSON: issued.answer(), authenticatorData: "a", signature: "s" },
         },
       }));
       expect(res.status).toBe(200);
@@ -671,22 +684,20 @@ describe("createWebAuthnHandlers", () => {
         mode: "register",
         credential: {
           id: "cred-1", rawId: "cred-1", type: "public-key",
-          response: { clientDataJSON: "c", attestationObject: "a" },
+          response: { clientDataJSON: issued.answer(), attestationObject: "a" },
         },
       }));
       expect(res.status).toBe(500);
       expect((await res.json()).error).toBe("user lookup failed");
     });
 
-    it("falls back to 'verify failed' when verify itself throws an opaque value", async () => {
-      // Symmetric companion to the above: on the verify-side the default
-      // remains 400/"verify failed". The split must not bleed the
-      // resolveUser default backwards. Inject a Core whose verify throws
-      // an opaque value with no message — that exercises both the
-      // 400 default and the message-fallback branch.
+    it("an opaque value thrown by the verifier is a refusal, answered with the fixed wording", async () => {
+      // Symmetric companion to the above: what a verifier throws is its
+      // verdict on the response, so it stays a 400 and the resolveUser
+      // default must not bleed backwards.
       const opaqueCore = new WebAuthnCore({
         rpId: "example.com", rpName: "Example", origin: "https://example.com",
-        challengeStore: new InMemoryChallengeStore(),
+        challengeStore: issued = new RecordingChallengeStore(),
         credentialStore: new InMemoryCredentialStore(),
         verifier: {
           async verifyRegistration() { throw {}; },
@@ -700,11 +711,11 @@ describe("createWebAuthnHandlers", () => {
         mode: "register",
         credential: {
           id: "cred-1", rawId: "cred-1", type: "public-key",
-          response: { clientDataJSON: "c", attestationObject: "a" },
+          response: { clientDataJSON: issued.answer(), attestationObject: "a" },
         },
       }));
       expect(res.status).toBe(400);
-      expect((await res.json()).error).toBe("verify failed");
+      expect((await res.json()).error).toMatch(/registration could not be verified/);
     });
   });
 
@@ -732,7 +743,7 @@ describe("createWebAuthnHandlers", () => {
       await seedCredsFor("victim", credentialStore);
       const c = new WebAuthnCore({
         rpId: "example.com", rpName: "Example", origin: "https://example.com",
-        challengeStore: new InMemoryChallengeStore(),
+        challengeStore: new RecordingChallengeStore(),
         credentialStore,
         verifier: new FakeVerifier(),
       });
@@ -751,7 +762,7 @@ describe("createWebAuthnHandlers", () => {
       await seedCredsFor("alice", credentialStore);
       const c = new WebAuthnCore({
         rpId: "example.com", rpName: "Example", origin: "https://example.com",
-        challengeStore: new InMemoryChallengeStore(),
+        challengeStore: new RecordingChallengeStore(),
         credentialStore,
         verifier: new FakeVerifier(),
       });
@@ -783,7 +794,7 @@ describe("createWebAuthnHandlers", () => {
       await seedCredsFor("victim", credentialStore);
       const c = new WebAuthnCore({
         rpId: "example.com", rpName: "Example", origin: "https://example.com",
-        challengeStore: new InMemoryChallengeStore(),
+        challengeStore: new RecordingChallengeStore(),
         credentialStore,
         verifier: new FakeVerifier(),
       });
@@ -817,7 +828,7 @@ describe("createWebAuthnHandlers", () => {
       await seedCredsFor("alice", credentialStore);
       const c = new WebAuthnCore({
         rpId: "example.com", rpName: "Example", origin: "https://example.com",
-        challengeStore: new InMemoryChallengeStore(),
+        challengeStore: new RecordingChallengeStore(),
         credentialStore,
         verifier: new FakeVerifier(),
       });
@@ -947,6 +958,210 @@ describe("createWebAuthnHandlers", () => {
       }));
       expect(res.status).toBe(400);
       expect((await res.json()).error).toMatch(/id and credential\.rawId must be equal/);
+    });
+  });
+
+  describe("registration needs somebody to decide whose account it is", () => {
+    const body = { mode: "register", user: { id: "victim", name: "v", displayName: "V" } };
+
+    it("is refused without normalizeRegistrationUser, and the operator learns why", async () => {
+      const seen: any[] = [];
+      const listExistingCredentials = vi.fn(() => ["cred-of-victim"]);
+      const { challenge } = create(core, {
+        resolveSessionId: () => "s1", listExistingCredentials,
+        onError: (e, c) => { seen.push([e, c]); },
+      });
+      const res = await challenge(postJson("https://x/c", body));
+      expect(res.status).toBe(403);
+      expect(await res.json()).toEqual({ error: "registration is not enabled" });
+      expect(listExistingCredentials).not.toHaveBeenCalled();
+      expect(issued.keys).toEqual([]);
+      expect(seen[0][0].cause.message).toMatch(/normalizeRegistrationUser/);
+      expect(seen[0][1]).toMatchObject({ endpoint: "challenge", status: 403 });
+    });
+
+    it("sign-in works without it", async () => {
+      const { challenge } = create(core, { resolveSessionId: () => "s1" });
+      expect((await challenge(postJson("https://x/c", { mode: "authenticate" }))).status).toBe(200);
+    });
+
+    it.each([{ id: 1, name: "n", displayName: "d" }, { id: {}, name: "n", displayName: "d" }, "alice", null])(
+      "answers 400 for the proposed user %j, which is the client's mistake",
+      async (user) => {
+        const hook = vi.fn();
+        const { challenge } = create(core, { resolveSessionId: () => "s1", normalizeRegistrationUser: hook });
+        expect((await challenge(postJson("https://x/c", { mode: "register", user }))).status).toBe(400);
+        expect(hook).not.toHaveBeenCalled();
+      },
+    );
+  });
+
+  describe("a hook that breaks its contract", () => {
+    const post = async (options: Partial<CreateWebAuthnHandlersOptions>, body: unknown) => {
+      const errors: any[] = [];
+      const { challenge } = createWebAuthnHandlers(core, {
+        resolveSessionId: () => "s1", onError: (e) => { errors.push(e); }, ...options,
+      });
+      const res = await challenge(postJson("https://x/c", body));
+      return { status: res.status, body: await res.json(), errors };
+    };
+    const signIn = { mode: "authenticate", userId: "alice" };
+
+    it.each([undefined, "", 42])(
+      "resolveAuthenticationUserId returning %j does not fall back to a usernameless sign-in",
+      async (value) => {
+        const r = await post({ resolveAuthenticationUserId: () => value as any }, signIn);
+        expect(r.status).toBe(500);
+        expect(r.body).toEqual({ error: "challenge failed" });
+        expect(r.errors[0].message).toMatch(/must return a user id, or null/);
+      },
+    );
+
+    it("resolveSessionId returning a Response is not taken for a session", async () => {
+      const r = await post({ resolveSessionId: () => new Response("no", { status: 403 }) as any }, signIn);
+      expect(r.status).toBe(500);
+      expect(r.body).toEqual({ error: "unauthorized" });
+      expect(r.errors[0].message).toMatch(/resolveSessionId must return a string or null/);
+    });
+
+    it("normalizeRegistrationUser returning nothing is named", async () => {
+      const r = await post(
+        { normalizeRegistrationUser: () => undefined as any },
+        { mode: "register", user: { id: "u", name: "n", displayName: "d" } },
+      );
+      expect(r.status).toBe(500);
+      expect(r.errors[0].message).toMatch(/normalizeRegistrationUser must return a user/);
+    });
+  });
+
+  describe("verify: refused, not decided, and signed in", () => {
+    const register = async (handlers: ReturnType<typeof create>, id = "cred-1") => {
+      await handlers.challenge(postJson("https://x/c", { mode: "register", user: { id: "u-1", name: "n", displayName: "D" } }));
+      return handlers.verify(postJson("https://x/v", { mode: "register", credential: {
+        id, rawId: id, type: "public-key", response: { clientDataJSON: issued.answer(), attestationObject: "a" },
+      } }));
+    };
+    const signIn = async (handlers: ReturnType<typeof create>, id = "cred-1") => {
+      await handlers.challenge(postJson("https://x/c", { mode: "authenticate" }));
+      return handlers.verify(postJson("https://x/v", { mode: "authenticate", credential: {
+        id, rawId: id, type: "public-key",
+        response: { clientDataJSON: issued.answer(), authenticatorData: "a", signature: "s" },
+      } }));
+    };
+    const mk = (verifier: Partial<IWebAuthnVerifier> = {}, store = new InMemoryCredentialStore()) => new WebAuthnCore({
+      rpId: "example.com", rpName: "Example", origin: "https://example.com",
+      challengeStore: issued = new RecordingChallengeStore(), credentialStore: store,
+      verifier: Object.assign(new FakeVerifier(), verifier),
+    });
+
+    it("answers a bad signature exactly like an unknown credential", async () => {
+      const reasons: any[] = [];
+      const handlers = createWebAuthnHandlers(mk({
+        verifyAuthentication: async () => { throw new Error("signature mismatch"); },
+      }), { resolveSessionId: () => "s1", onError: (e: any, c) => { reasons.push([e.cause.message, c.status]); } });
+      await register(handlers);
+      const known = await signIn(handlers);
+      const unknown = await signIn(handlers, "cred-2");
+      expect(known.status).toBe(unknown.status);
+      expect(await known.text()).toBe(await unknown.text());
+      // The operator still sees the difference.
+      expect(reasons).toEqual([["signature mismatch", 400], ["unknown credential cred-2", 400]]);
+    });
+
+    it.each(["getById", "put"] as const)("answers 500 when credentialStore.%s fails, without the detail", async (method) => {
+      const store = new InMemoryCredentialStore();
+      const errors: any[] = [];
+      const handlers = createWebAuthnHandlers(mk({}, store), {
+        resolveSessionId: () => "s1", onError: (e, c) => { errors.push([e, c.endpoint, c.status]); },
+      });
+      const down = new Error("ECONNREFUSED 10.0.0.5:5432");
+      store[method] = async () => { throw down; };
+      const res = await register(handlers);
+      expect(res.status).toBe(500);
+      expect(await res.json()).toEqual({ error: "verify failed" });
+      expect(errors).toEqual([[down, "verify", 500]]);
+    });
+
+    it("answers 500 when the verifier cannot run, and keeps the detail off the wire", async () => {
+      const missing = Object.assign(new Error("@simplewebauthn/server is not installed"), { status: 500, clientVisible: false });
+      const handlers = createWebAuthnHandlers(mk({ verifyRegistration: async () => { throw missing; } }), {
+        resolveSessionId: () => "s1",
+      });
+      const res = await register(handlers);
+      expect(res.status).toBe(500);
+      expect(await res.json()).toEqual({ error: "verify failed" });
+    });
+
+    it("sends three members of what resolveUser returns, not the row", async () => {
+      const handlers = createWebAuthnHandlers(mk(), {
+        resolveSessionId: () => "s1",
+        resolveUser: (id) => ({ id, name: "n", displayName: "D", passwordHash: "$2b$", totp: "x" }),
+      });
+      expect((await (await register(handlers)).json()).user).toEqual({ id: "u-1", name: "n", displayName: "D" });
+    });
+
+    it("answers 500 for a row without them, rather than 200 that the element refuses", async () => {
+      const errors: any[] = [];
+      const handlers = createWebAuthnHandlers(mk(), {
+        resolveSessionId: () => "s1", resolveUser: (id) => ({ id, email: "a@x" }) as any,
+        onError: (e) => { errors.push(e); },
+      });
+      const res = await register(handlers);
+      expect(res.status).toBe(500);
+      expect(await res.json()).toEqual({ error: "user lookup failed" });
+      expect(errors[0].message).toMatch(/resolveUser must return/);
+    });
+
+    it.each([null, undefined])("refuses a sign-in whose user is gone (resolveUser returned %s)", async (gone) => {
+      const onAuthenticated = vi.fn();
+      const handlers = createWebAuthnHandlers(mk(), {
+        resolveSessionId: () => "s1", resolveUser: () => gone, onAuthenticated,
+      });
+      expect((await register(handlers)).status).toBe(200);
+      const res = await signIn(handlers);
+      expect(res.status).toBe(400);
+      expect((await res.json()).error).toMatch(/not recognized for this session/);
+      expect(onAuthenticated).not.toHaveBeenCalled();
+    });
+
+    it("calls onAuthenticated after a sign-in only, and adds its headers to the answer", async () => {
+      const calls: any[] = [];
+      const handlers = createWebAuthnHandlers(mk(), {
+        resolveSessionId: () => "s1", resolveUser: (id) => ({ id, name: "n", displayName: "D" }),
+        onAuthenticated: async (request, result) => {
+          calls.push([request.url, result]);
+          return { "x-session": "new", "content-type": "text/plain" };
+        },
+      });
+      const registered = await register(handlers);
+      expect(calls).toEqual([]);
+      expect(registered.headers.get("x-session")).toBeNull();
+
+      const res = await signIn(handlers);
+      expect(res.status).toBe(200);
+      expect(calls).toEqual([["https://x/v", {
+        userId: "u-1", credentialId: "cred-1", user: { id: "u-1", name: "n", displayName: "D" },
+      }]]);
+      expect(res.headers.get("x-session")).toBe("new");
+      expect(res.headers.get("content-type")).toBe("application/json");
+    });
+
+    it("fails the sign-in when onAuthenticated throws", async () => {
+      const handlers = createWebAuthnHandlers(mk(), {
+        resolveSessionId: () => "s1", onAuthenticated: () => { throw new Error("session store down"); },
+      });
+      await register(handlers);
+      const res = await signIn(handlers);
+      expect(res.status).toBe(500);
+      expect(await res.json()).toEqual({ error: "sign-in failed" });
+    });
+
+    it.each([
+      ["throws", () => { throw new Error("logger"); }],
+      ["rejects", () => Promise.reject(new Error("logger"))],
+    ])("does not let an onError that %s change the answer", async (_name, onError) => {
+      const handlers = createWebAuthnHandlers(mk(), { resolveSessionId: () => "s1", onError });
+      expect((await signIn(handlers)).status).toBe(400);
     });
   });
 });

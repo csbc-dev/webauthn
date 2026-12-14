@@ -106,6 +106,8 @@ export async function startServer(port = 0): Promise<TestServer> {
     // derive this from a cookie.
     resolveSessionId: (req) => req.headers.get("x-session-id"),
     resolveUser: (id) => ({ id, name: `${id}@test`, displayName: id }),
+    // A test page may register anybody; a real hook takes the id from the session.
+    normalizeRegistrationUser: (_req, proposed) => proposed,
   });
 
   const server = http.createServer(async (req, res) => {
@@ -174,6 +176,7 @@ export async function startServer(port = 0): Promise<TestServer> {
   handlers = createWebAuthnHandlers(core, {
     resolveSessionId: (req) => req.headers.get("x-session-id"),
     resolveUser: (id) => ({ id, name: `${id}@test`, displayName: id }),
+    normalizeRegistrationUser: (_req, proposed) => proposed,
   });
 
   return {
@@ -194,6 +197,7 @@ export async function startServer(port = 0): Promise<TestServer> {
       handlers = createWebAuthnHandlers(core, {
         resolveSessionId: (req) => req.headers.get("x-session-id"),
         resolveUser: (id) => ({ id, name: `${id}@test`, displayName: id }),
+        normalizeRegistrationUser: (_req, proposed) => proposed,
       });
     },
   };

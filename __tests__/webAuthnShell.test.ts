@@ -91,9 +91,9 @@ describe("<passkey-auth> shell", () => {
   });
 
   describe("attribute mapping", () => {
-    it("defaults mode to register and timeout to 60000", () => {
+    it("has no default mode, and defaults timeout to 60000", () => {
       const el = mkElement({});
-      expect(el.mode).toBe("register");
+      expect(el.mode).toBe("");
       expect(el.timeout).toBe(60_000);
     });
 
@@ -882,6 +882,8 @@ describe("<passkey-auth> shell", () => {
       el.start().catch(() => {});
       await Promise.resolve();
       el.remove();
+      // Decided once the removal is over: it may be half of a move.
+      await Promise.resolve();
       expect(signal?.aborted).toBe(true);
     });
   });
@@ -1017,11 +1019,12 @@ describe("<passkey-auth> shell", () => {
       // queueing. This is the scenario the generation counter fixes.
       const third = el.start();
 
-      // First must reject (aborted). Second also rejects (aborted by
-      // the third before it even got to run the ceremony, or by
-      // generation-skip). Third runs the ceremony and completes.
+      // First must reject (aborted). Second also rejects: the third
+      // replaced it before it got to run the ceremony, and a start() that
+      // resolved without `completed` would be taken for a sign-in. Third
+      // runs the ceremony and completes.
       await expect(first).rejects.toThrow();
-      await expect(second).resolves.toBeUndefined();  // generation-skip: no-op resolve
+      await expect(second).rejects.toMatchObject({ name: "AbortError" });
       await expect(third).resolves.toBeUndefined();
       expect(el.status).toBe("completed");
       // First signal was aborted. The test's key invariant is that
@@ -1413,6 +1416,287 @@ describe("<passkey-auth> shell", () => {
       await el.start();
       const arg = getMock.mock.calls[0][0];
       expect(arg.publicKey.allowCredentials[0].transports).toEqual(["internal", "hybrid"]);
+    });
+  });
+
+  /** A server for a whole ceremony. `hold` keeps a phase waiting until it is
+   *  released or the request is aborted, as a real fetch would be. */
+  function serve({ hold }: { hold?: "challenge" | "verify" } = {}) {
+    const calls: string[] = [];
+    let release = (): void => {};
+    globalThis.fetch = vi.fn().mockImplementation((url: string, init: RequestInit) => {
+      const phase = url === "/c" ? "challenge" : "verify";
+      calls.push(phase);
+      const answer = () => ({
+        ok: true,
+        json: async () => phase === "challenge"
+          ? { challenge: encode(new Uint8Array([1])), rpId: "x", allowCredentials: [] }
+          : { credentialId: "cred-1", user: null },
+      });
+      if (init.signal?.aborted) return Promise.reject(new DOMException("aborted", "AbortError"));
+      if (phase !== hold) return Promise.resolve(answer());
+      return new Promise((resolve, reject) => {
+        release = () => resolve(answer());
+        init.signal!.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")));
+      });
+    }) as any;
+    stubCredentials({
+      get: vi.fn().mockResolvedValue(fakeAssertionCredential()),
+      create: vi.fn().mockResolvedValue(fakeAttestationCredential()),
+    });
+    return { calls, release: () => release() };
+  }
+  const signIn = (extra: Record<string, string> = {}) =>
+    mkElement({ mode: "authenticate", "challenge-url": "/c", "verify-url": "/v", ...extra });
+  const statuses = (el: WebAuthn): string[] => {
+    const seen: string[] = [];
+    el.addEventListener("passkey-auth:status-changed", (e: any) => seen.push(e.detail));
+    return seen;
+  };
+  const settle = () => new Promise((r) => setTimeout(r, 20));
+
+  describe("a cancel reaches a start() that has not begun", () => {
+    it("abort() in the same task", async () => {
+      const { calls } = serve();
+      const el = signIn();
+      const p = el.start();
+      el.abort();
+      await expect(p).rejects.toMatchObject({ name: "AbortError" });
+      expect(calls).toEqual([]);
+      expect(el.status).toBe("error");
+      expect(el.error?.name).toBe("AbortError");
+    });
+
+    it("removal in the same task", async () => {
+      serve({ hold: "challenge" });
+      const el = signIn();
+      const p = el.start();
+      el.remove();
+      await expect(p).rejects.toMatchObject({ name: "AbortError" });
+    });
+
+    it("trigger = false in the same task", async () => {
+      const { calls } = serve();
+      const el = signIn();
+      el.trigger = true;
+      el.trigger = false;
+      await settle();
+      expect(calls).toEqual([]);
+      expect(el.status).toBe("error");
+    });
+
+    it("abort() while a start() waits for the previous ceremony to unwind", async () => {
+      const { calls } = serve({ hold: "challenge" });
+      const el = signIn();
+      const first = el.start();
+      first.catch(() => {});
+      await settle();
+      const second = el.start();
+      el.abort();
+      await expect(second).rejects.toMatchObject({ name: "AbortError" });
+      expect(calls).toEqual(["challenge"]);
+    });
+
+    it("does not reach a start() made after it", async () => {
+      serve();
+      const el = signIn();
+      el.start().catch(() => {});
+      el.abort();
+      await expect(el.start()).resolves.toBeUndefined();
+      expect(el.status).toBe("completed");
+      el.remove();
+      await expect(el.start()).resolves.toBeUndefined(); // started while detached, on purpose
+    });
+
+    it("moving the element does not cancel", async () => {
+      const server = serve({ hold: "challenge" });
+      const el = signIn();
+      const p = el.start();
+      await settle();
+      const other = document.createElement("div");
+      document.body.append(other);
+      other.append(el);
+      await settle();
+      server.release();
+      await expect(p).resolves.toBeUndefined();
+    });
+  });
+
+  describe("trigger stands for the ceremony it started", () => {
+    it.each(["completed", "error"])("can be set again from a listener of %s", async (final) => {
+      const { calls } = serve();
+      const el = signIn();
+      if (final === "error") stubCredentials({ get: vi.fn().mockRejectedValue(new DOMException("no", "NotAllowedError")) });
+      let again = 0;
+      el.addEventListener("passkey-auth:status-changed", (e: any) => {
+        if (e.detail !== final || again++) return;
+        expect(el.trigger).toBe(false);
+        el.trigger = true;
+      });
+      el.trigger = true;
+      await settle();
+      expect(calls.filter((c) => c === "challenge")).toHaveLength(2);
+      expect(el.trigger).toBe(false);
+    });
+
+    it("an older ceremony that unwinds late leaves the new one's flag alone", async () => {
+      const server = serve({ hold: "challenge" });
+      const el = signIn();
+      const flags: boolean[] = [];
+      el.addEventListener("passkey-auth:trigger-changed", (e: any) => flags.push(e.detail));
+      el.trigger = true;
+      await settle();
+      el.trigger = false;
+      el.trigger = true;
+      await settle();
+      expect(el.trigger).toBe(true);
+      expect(flags).toEqual([true, false, true]);
+      // ... so that setting it to false still cancels.
+      el.trigger = false;
+      server.release();
+      await settle();
+      expect(el.error?.name).toBe("AbortError");
+    });
+
+    it("starts nothing when a listener takes it back at once", async () => {
+      const { calls } = serve();
+      const el = signIn();
+      el.addEventListener("passkey-auth:trigger-changed", (e: any) => { if (e.detail) el.trigger = false; });
+      el.trigger = true;
+      await settle();
+      expect(calls).toEqual([]);
+      expect(el.trigger).toBe(false);
+    });
+
+    it("goes back when an imperative start() replaced it before it ran", async () => {
+      serve();
+      const el = signIn();
+      el.trigger = true;
+      await el.start();
+      await settle();
+      expect(el.trigger).toBe(false);
+      expect(el.status).toBe("completed");
+    });
+  });
+
+  describe("inputs", () => {
+    it.each([undefined, "Authenticate", "login", "authenticate "])(
+      "mode %j fails before any request, rather than create a passkey",
+      async (mode) => {
+        const { calls } = serve();
+        const el = mkElement({
+          "challenge-url": "/c", "verify-url": "/v",
+          "user-id": "u", "user-name": "n", "user-display-name": "d", ...(mode === undefined ? {} : { mode }),
+        });
+        await expect(el.start()).rejects.toThrow(/mode attribute must be "register" or "authenticate"/);
+        expect(calls).toEqual([]);
+        expect(el.mode).toBe("");
+      },
+    );
+
+    it.each([null, undefined])("assigning %s removes the attribute", (value) => {
+      const el = mkElement({});
+      const props = {
+        mode: "mode", challengeUrl: "challenge-url", verifyUrl: "verify-url", userId: "user-id", userName: "user-name",
+        userDisplayName: "user-display-name", timeout: "timeout", requestTimeout: "request-timeout",
+      } as const;
+      for (const [prop, attribute] of Object.entries(props)) {
+        (el as any)[prop] = 5;
+        expect(el.getAttribute(attribute)).toBe("5");
+        (el as any)[prop] = value;
+        expect(el.hasAttribute(attribute)).toBe(false);
+      }
+    });
+
+    it("takes over what was assigned before the element was defined", async () => {
+      const { calls } = serve();
+      const el = document.createElement("passkey-auth") as WebAuthn;
+      const before = {
+        mode: "authenticate", challengeUrl: "/c", verifyUrl: "/v",
+        requestHeaders: { Authorization: "Bearer t" }, trigger: true,
+      };
+      // What an assignment to an undefined element leaves behind. `trigger`
+      // first: it must still run last.
+      for (const [name, value] of Object.entries(before).reverse()) {
+        Object.defineProperty(el, name, { value, writable: true, enumerable: true, configurable: true });
+      }
+      document.body.append(el);
+      await settle();
+      expect(calls).toEqual(["challenge", "verify"]);
+      expect((globalThis.fetch as any).mock.calls[0][1].headers.get("authorization")).toBe("Bearer t");
+      expect(Object.keys(before).filter((n) => Object.prototype.hasOwnProperty.call(el, n))).toEqual([]);
+      expect(el.status).toBe("completed");
+      expect(el.trigger).toBe(false);
+    });
+
+    it("accepts a Headers, given or returned, and copies it", async () => {
+      serve();
+      const el = signIn();
+      const headers = new Headers({ "X-Token": "a" });
+      el.requestHeaders = headers;
+      headers.set("X-Token", "b");
+      await el.start();
+      el.requestHeaders = () => new Headers({ "X-Token": "c" });
+      await el.start();
+      expect((globalThis.fetch as any).mock.calls.map((c: any) => c[1].headers.get("x-token"))).toEqual(["a", "a", "c", "c"]);
+    });
+
+    it.each([
+      ["a Map", new Map([["X-Token", "a"]])],
+      ["pairs", [["X-Token", "a"]]],
+    ])("refuses %s instead of sending nothing", async (_name, value) => {
+      const { calls } = serve();
+      const el = signIn();
+      el.requestHeaders = value as any;
+      await expect(el.start()).rejects.toThrow(/plain object of header values or a Headers/);
+      el.requestHeaders = () => value as any;
+      await expect(el.start()).rejects.toThrow(/plain object of header values or a Headers/);
+      expect(calls).toEqual([]);
+    });
+  });
+
+  describe("requests to the server", () => {
+    it.each(["challenge", "verify"] as const)("gives up on a %s that is not answered", async (hold) => {
+      serve({ hold });
+      const el = signIn({ "request-timeout": "30" });
+      await expect(el.start()).rejects.toMatchObject({
+        name: "TimeoutError", message: expect.stringContaining(`${hold} request got no answer within 30 ms`),
+      });
+      expect(el.status).toBe("error");
+    });
+
+    it("reports an abort as an abort, not as a timeout", async () => {
+      serve({ hold: "challenge" });
+      const el = signIn({ "request-timeout": "30" });
+      const p = el.start();
+      await Promise.resolve();
+      el.abort();
+      await expect(p).rejects.toMatchObject({ name: "AbortError" });
+    });
+
+    it("does not fire at once for a limit beyond what a timer holds", async () => {
+      const server = serve({ hold: "challenge" });
+      const el = signIn({ "request-timeout": String(2 ** 31) });
+      const p = el.start();
+      await settle();
+      expect(el.status).toBe("challenging");
+      server.release();
+      await expect(p).resolves.toBeUndefined();
+    });
+
+    it("has a limit of 30 s by default, and for a value that is not one", () => {
+      expect(mkElement({}).requestTimeout).toBe(30_000);
+      for (const v of ["0", "-1", "30s", "Infinity"]) expect(mkElement({ "request-timeout": v }).requestTimeout).toBe(30_000);
+    });
+
+    it("puts the status and the phase on the error, and quotes the body in part", async () => {
+      serve();
+      globalThis.fetch = vi.fn().mockResolvedValue({
+        ok: false, status: 502, statusText: "Bad Gateway", text: async () => "x".repeat(50_000),
+      }) as any;
+      const el = signIn();
+      await expect(el.start()).rejects.toMatchObject({ status: 502, phase: "challenge" });
+      expect(el.error!.message.length).toBeLessThan(250);
     });
   });
 });

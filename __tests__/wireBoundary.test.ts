@@ -4,6 +4,8 @@ import { WebAuthnCore } from "../src/core/WebAuthnCore";
 import { InMemoryChallengeStore } from "../src/stores/InMemoryChallengeStore";
 import { InMemoryCredentialStore } from "../src/stores/InMemoryCredentialStore";
 import { createWebAuthnHandlers } from "../src/server/createWebAuthnHandlers";
+import { encode, decode } from "../src/codec/base64url";
+import { clientData } from "./fixtures";
 import {
   IWebAuthnVerifier, RegistrationResponseJSON,
   VerifiedRegistration, VerifiedAuthentication,
@@ -64,6 +66,7 @@ describe("wire boundary: Core ↔ handlers ↔ Shell", () => {
   it("survives a registration when user-id contains non-base64url characters", async () => {
     const handlers = createWebAuthnHandlers(core, {
       resolveSessionId: () => "session-1",
+      normalizeRegistrationUser: (_req, proposed) => proposed,
     });
 
     // Bridge fetch → handlers. Both endpoints are Request → Response.
@@ -102,7 +105,7 @@ describe("wire boundary: Core ↔ handlers ↔ Shell", () => {
           authenticatorAttachment: "platform",
           getClientExtensionResults: () => ({}),
           response: {
-            clientDataJSON: new Uint8Array([9]).buffer,
+            clientDataJSON: decode(clientData(encode(args.publicKey!.challenge as Uint8Array))).buffer,
             attestationObject: new Uint8Array([8]).buffer,
             getTransports: () => ["internal"],
           },

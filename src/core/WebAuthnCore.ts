@@ -1,13 +1,13 @@
 import { raiseError } from "../raiseError.js";
-import { encode, randomChallenge } from "../codec/base64url.js";
+import { decode, encode, randomChallenge } from "../codec/base64url.js";
 import { KNOWN_TRANSPORTS_SET } from "../transports.js";
 import {
   IWcBindable, WebAuthnCoreOptions, WebAuthnStatus, WebAuthnUser,
   PublicKeyCredentialCreationOptionsJSON,
   PublicKeyCredentialRequestOptionsJSON, RegistrationResponseJSON,
-  AuthenticationResponseJSON, CredentialRecord, UserVerificationRequirement,
-  AttestationConveyancePreference, IChallengeStore, ICredentialStore,
-  IWebAuthnVerifier,
+  AuthenticationResponseJSON, ChallengeSlot, CredentialRecord,
+  UserVerificationRequirement, AttestationConveyancePreference,
+  ResidentKeyRequirement, IChallengeStore, ICredentialStore, IWebAuthnVerifier,
 } from "../types.js";
 
 /** Default challenge byte length. RFC recommends >=16; 32 is the spec floor. */
@@ -37,11 +37,26 @@ const DEFAULT_PUB_KEY_PARAMS: Array<{ type: "public-key"; alg: number }> = [
  */
 const _BASE64URL_RE = /^[A-Za-z0-9_-]+$/;
 
+/** WebAuthn L3 §7.1: registration fails for a credential id above this size. */
+const MAX_CREDENTIAL_ID_BYTES = 1023;
+
+/**
+ * The one answer to an assertion that is refused because of its credential:
+ * unknown, somebody else's, or a signature that does not verify. A different
+ * wording for any of them would tell a caller who does not hold the key
+ * whether a credential id is registered here.
+ */
+const CREDENTIAL_NOT_RECOGNIZED = "credential not recognized for this session.";
+
+const USER_VERIFICATION = ["required", "preferred", "discouraged"] as const;
+const ATTESTATION = ["none", "indirect", "direct", "enterprise"] as const;
+const RESIDENT_KEY = ["required", "preferred", "discouraged"] as const;
+
 /**
  * Headless WebAuthn core.
  *
  * Lives server-side. Holds the relying-party identity, a challenge store
- * (per-session nonce), a credential store (public keys + sign counters),
+ * (single-use nonces bound to a session), a credential store (public keys + sign counters),
  * and a pluggable verifier that does the CBOR/COSE + signature check.
  *
  * Credential material never crosses this Core directly — the browser
@@ -105,6 +120,8 @@ export class WebAuthnCore extends EventTarget {
   private _verifier: IWebAuthnVerifier;
   private _userVerification: UserVerificationRequirement;
   private _attestation: AttestationConveyancePreference;
+  private _residentKey: ResidentKeyRequirement;
+  private _allowCrossOrigin: boolean;
   private _timeout: number;
   private _challengeBytes: number;
   private _challengeTtlMs: number;
@@ -155,6 +172,8 @@ export class WebAuthnCore extends EventTarget {
         raiseError("options.origin must be a non-empty string or a non-empty array of strings.");
       }
     }
+    _checkRpId(options.rpId);
+    for (const o of Array.isArray(options.origin) ? options.origin : [options.origin]) _checkOrigin(o);
     if (!options.challengeStore) raiseError("options.challengeStore is required.");
     if (!options.credentialStore) raiseError("options.credentialStore is required.");
     if (!options.verifier) raiseError("options.verifier is required.");
@@ -165,8 +184,14 @@ export class WebAuthnCore extends EventTarget {
     this._challengeStore = options.challengeStore;
     this._credentialStore = options.credentialStore;
     this._verifier = options.verifier;
-    this._userVerification = options.userVerification ?? "preferred";
-    this._attestation = options.attestation ?? "none";
+    // A misspelt value must not fall to the permissive side. The browser treats
+    // an unknown string as its default, and verify asks for user verification
+    // only when the value is exactly "required", so "Required" would switch the
+    // check off without a word.
+    this._userVerification = _oneOf("userVerification", options.userVerification ?? "preferred", USER_VERIFICATION);
+    this._attestation = _oneOf("attestation", options.attestation ?? "none", ATTESTATION);
+    this._residentKey = _oneOf("residentKey", options.residentKey ?? "required", RESIDENT_KEY);
+    this._allowCrossOrigin = options.allowCrossOrigin === true;
     this._timeout = options.timeout ?? DEFAULT_TIMEOUT_MS;
     // Validate timeout symmetrically with Shell's `get timeout()`
     // (Number.isFinite && > 0). Without this, a caller bypassing the
@@ -286,8 +311,8 @@ export class WebAuthnCore extends EventTarget {
   /**
    * Reset Shell-visible state to idle. Used between ceremonies so a success
    * from the previous attempt does not bleed into the current one's status.
-   * Does NOT clear the challenge store — that is sessionId-scoped and
-   * managed by put/take directly.
+   * Does NOT clear the challenge store — its slots belong to sessions and
+   * are managed by put/take directly.
    */
   reset(): void {
     this._setError(null);
@@ -301,11 +326,12 @@ export class WebAuthnCore extends EventTarget {
   /**
    * Issue a challenge + option blob for `navigator.credentials.create()`.
    *
-   * Writes the per-session challenge slot BEFORE returning the blob so a
-   * racing verify() from a duplicated session cannot land between issue and
-   * store. `sessionId` is any stable per-browser-session identifier the
-   * server supplies (cookie-derived is the common choice) — the Core does
-   * not care about its shape, only that verify() presents the same id.
+   * Writes the challenge slot BEFORE returning the blob so a racing verify()
+   * cannot land between issue and store. `sessionId` is any stable
+   * per-browser-session identifier the server supplies (cookie-derived is the
+   * common choice) — the Core does not care about its shape, only that
+   * verify() presents the same id. Each challenge has a slot of its own, so a
+   * second ceremony in the same session does not disturb the first.
    */
   async createRegistrationChallenge(
     sessionId: string,
@@ -342,9 +368,10 @@ export class WebAuthnCore extends EventTarget {
     // bytes AFTER UTF-8 encoding — authenticators MAY reject longer
     // values, and the browser's `navigator.credentials.create()` throws
     // a hard-to-diagnose TypeError when given an oversized BufferSource.
-    // Checking here (before challenge-slot write) surfaces the failure
-    // as a clean raiseError the handler turns into 400, instead of a
-    // cryptic browser-side TypeError that burns the challenge slot.
+    // Checking here (before challenge-slot write) surfaces the failure as a
+    // clean raiseError instead of a cryptic browser-side TypeError that burns
+    // the challenge slot. The shipped handler answers 500: the id comes from
+    // the application's `normalizeRegistrationUser`, not from the client.
     {
       const encoded = new TextEncoder().encode(user.id);
       if (encoded.byteLength > 64) {
@@ -389,7 +416,7 @@ export class WebAuthnCore extends EventTarget {
     this._setStatus("challenging");
     try {
       const challenge = randomChallenge(this._challengeBytes);
-      await this._challengeStore.put(sessionId, {
+      await this._challengeStore.put(_slotKey(sessionId, challenge), {
         challenge,
         mode: "register",
         userId: user.id,
@@ -413,7 +440,7 @@ export class WebAuthnCore extends EventTarget {
         },
         challenge,
         pubKeyCredParams: DEFAULT_PUB_KEY_PARAMS,
-        timeout: this._timeout,
+        timeout: this._promptTimeout(),
         excludeCredentials: normalizedExcludes.map((e) => ({
           id: e.id,
           type: "public-key",
@@ -421,7 +448,8 @@ export class WebAuthnCore extends EventTarget {
         })),
         authenticatorSelection: {
           userVerification: this._userVerification,
-          residentKey: "preferred",
+          residentKey: this._residentKey,
+          ...(this._residentKey === "required" ? { requireResidentKey: true } : {}),
         },
         attestation: this._attestation,
       };
@@ -440,9 +468,13 @@ export class WebAuthnCore extends EventTarget {
    * Verify an `attestation` returned by `navigator.credentials.create()` and
    * persist the new credential on success.
    *
-   * The per-session challenge is consumed (take) BEFORE verification — so a
-   * failed verification cannot be retried with the same challenge. Any retry
-   * must go through a fresh `createRegistrationChallenge`.
+   * The challenge is consumed (take) BEFORE verification — so a failed
+   * verification cannot be retried with the same challenge. Any retry must go
+   * through a fresh `createRegistrationChallenge`.
+   *
+   * An error marked `clientVisible: true` refuses the response. Any other
+   * error means that the server could not decide, because a store or the
+   * verifier failed, and is not the client's doing.
    */
   async verifyRegistration(
     sessionId: string,
@@ -480,10 +512,7 @@ export class WebAuthnCore extends EventTarget {
     this._setError(null);
     this._setStatus("verifying");
 
-    const slot = await this._challengeStore.take(sessionId);
-    if (!slot) {
-      return this._failVerify("no active challenge for this session.");
-    }
+    const slot = await this._takeSlot(sessionId, response.response?.clientDataJSON);
     if (slot.mode !== "register") {
       return this._failVerify(`challenge mode mismatch: expected "register", got "${slot.mode}".`);
     }
@@ -494,23 +523,23 @@ export class WebAuthnCore extends EventTarget {
       return this._failVerify("challenge expired.");
     }
 
-    let verified;
-    try {
-      verified = await this._verifier.verifyRegistration({
+    const verified = await this._runVerifier(
+      () => this._verifier.verifyRegistration({
         response,
         expectedChallenge: slot.challenge,
         expectedOrigin: this._origin,
         expectedRPID: this._rpId,
         requireUserVerification: this._userVerification === "required",
-      });
-    } catch (e: unknown) {
-      // Normalize to Error so `_failStatus` / the error surface sees a
-      // well-typed value even when a third-party store / verifier throws
-      // a non-Error (string, plain object, etc.). Preserves identity
-      // for real Errors.
-      const err = e instanceof Error ? e : new Error(String(e));
-      this._failStatus(err);
-      throw err;
+        attestation: this._attestation,
+      }),
+      "registration could not be verified.",
+    );
+    if (!_isCounter(verified.counter)) {
+      return this._fault(new Error("[@csbc-dev/webauthn] the verifier returned an invalid counter for a registration."));
+    }
+    // base64url writes 3 bytes as 4 characters.
+    if (verified.credentialId.length > Math.ceil(MAX_CREDENTIAL_ID_BYTES * 4 / 3)) {
+      return this._failVerify(`credential id is longer than ${MAX_CREDENTIAL_ID_BYTES} bytes.`);
     }
 
     // Defense in depth against duplicate-credential persistence. The
@@ -537,7 +566,7 @@ export class WebAuthnCore extends EventTarget {
     //
     // We surface this as a Verify failure (not a Core invariant break)
     // so the handler turns it into 400 like every other verify rejection.
-    const existing = await this._credentialStore.getById(verified.credentialId);
+    const existing = await this._store(() => this._credentialStore.getById(verified.credentialId));
     if (existing) {
       return this._failVerify(
         existing.userId === slot.userId
@@ -562,17 +591,7 @@ export class WebAuthnCore extends EventTarget {
       transports: _filterPersistedTransports(verified.transports ?? response.response.transports),
       createdAt: Date.now(),
     };
-    try {
-      await this._credentialStore.put(record);
-    } catch (e: unknown) {
-      // Normalize to Error so `_failStatus` / the error surface sees a
-      // well-typed value even when a third-party store / verifier throws
-      // a non-Error (string, plain object, etc.). Preserves identity
-      // for real Errors.
-      const err = e instanceof Error ? e : new Error(String(e));
-      this._failStatus(err);
-      throw err;
-    }
+    await this._store(() => this._credentialStore.put(record));
     this._setCredentialId(verified.credentialId);
     this._setStatus("completed");
     return record;
@@ -623,7 +642,7 @@ export class WebAuthnCore extends EventTarget {
     this._setStatus("challenging");
     try {
       const challenge = randomChallenge(this._challengeBytes);
-      await this._challengeStore.put(sessionId, {
+      await this._challengeStore.put(_slotKey(sessionId, challenge), {
         challenge,
         mode: "authenticate",
         userId,
@@ -639,7 +658,7 @@ export class WebAuthnCore extends EventTarget {
       }
       return {
         challenge,
-        timeout: this._timeout,
+        timeout: this._promptTimeout(),
         rpId: this._rpId,
         allowCredentials,
         userVerification: this._userVerification,
@@ -682,11 +701,15 @@ export class WebAuthnCore extends EventTarget {
    * sit this Core behind a rate-limiter that rejects the Nth failed
    * verify per client IP before the timing leak becomes exploitable.
    *
-   * The verbatim error strings returned from this method intentionally
-   * collapse the distinct rejection reasons (unknown credential, wrong
-   * user, mode mismatch) into the same "credential not recognized for
-   * this session." wire message — that closes the message-content
-   * side channel even though the timing channel remains.
+   * The error strings of this method intentionally collapse every reason
+   * that depends on the credential (unknown, somebody else's, a signature
+   * that does not verify) into the same "credential not recognized for this
+   * session." wire message — that closes the message-content side channel
+   * even though the timing channel remains. The reason itself is kept as
+   * `cause` on the error. Reasons decided before the credential is looked up
+   * (a malformed id, no active challenge, a wrong mode, an expired
+   * challenge) say nothing about the credential and keep wordings of their
+   * own, so that a client can tell a retry from a refusal.
    */
   async verifyAuthentication(
     sessionId: string,
@@ -716,10 +739,7 @@ export class WebAuthnCore extends EventTarget {
     this._setError(null);
     this._setStatus("verifying");
 
-    const slot = await this._challengeStore.take(sessionId);
-    if (!slot) {
-      return this._failVerify("no active challenge for this session.");
-    }
+    const slot = await this._takeSlot(sessionId, response.response?.clientDataJSON);
     if (slot.mode !== "authenticate") {
       return this._failVerify(`challenge mode mismatch: expected "authenticate", got "${slot.mode}".`);
     }
@@ -727,15 +747,15 @@ export class WebAuthnCore extends EventTarget {
       return this._failVerify("challenge expired.");
     }
 
-    const record = await this._credentialStore.getById(response.id);
+    const record = await this._store(() => this._credentialStore.getById(response.id));
     if (!record) {
       // Same generic wording as the userId-mismatch branch below — the
       // two conditions must return the same external message so the
       // verify endpoint does not expose a probe oracle ("yes this
       // credentialId exists but belongs to somebody else" vs "this
-      // credentialId is unknown"). The distinction is preserved in the
-      // structured log via `core.error` for the operator.
-      return this._failVerify("credential not recognized for this session.");
+      // credentialId is unknown"). The distinction is preserved for the
+      // operator as `cause`, on the thrown error and on `core.error`.
+      return this._failVerify(CREDENTIAL_NOT_RECOGNIZED, new Error(`unknown credential ${response.id}`));
     }
     // If the challenge carried a userId (targeted authentication), the
     // assertion's credential must belong to that user. Without this guard,
@@ -743,37 +763,38 @@ export class WebAuthnCore extends EventTarget {
     // satisfy it with user B's passkey — allowCredentials filtering is
     // a client-side hint, not a server enforcement.
     //
-    // Error message: use the same generic "credential not recognized
-    // for this session" wording regardless of WHY the mismatch occurred
-    // (unknown credential, wrong user, mode mismatch). Distinct error
-    // strings would let an attacker enumerate which credentialIds belong
-    // to a targeted user by probing the verify endpoint — a softer
-    // version of the credential-id-leak the `resolveAuthenticationUserId`
-    // hook closes on the challenge side. The internal record.userId is
-    // retained on `core.error` for operator debugging via structured
-    // logs, but the user-facing wire message stays opaque.
+    // Error message: the same generic wording as above. Distinct error
+    // strings would let an attacker enumerate which credentialIds belong to a
+    // targeted user by probing the verify endpoint — a softer version of the
+    // credential-id leak the `resolveAuthenticationUserId` hook closes on the
+    // challenge side. The owner is kept in `cause` for the operator's logs,
+    // but the wire message stays opaque.
     if (slot.userId && record.userId !== slot.userId) {
-      return this._failVerify("credential not recognized for this session.");
+      return this._failVerify(
+        CREDENTIAL_NOT_RECOGNIZED,
+        new Error(`credential ${response.id} belongs to user ${record.userId}; the challenge was issued for ${slot.userId}`),
+      );
     }
 
-    let verified;
-    try {
-      verified = await this._verifier.verifyAuthentication({
+    // A signature that does not verify gets that wording too: the caller may
+    // know a credential id without holding its key, and any other answer would
+    // confirm that the id is registered here.
+    const verified = await this._runVerifier(
+      () => this._verifier.verifyAuthentication({
         response,
         expectedChallenge: slot.challenge,
         expectedOrigin: this._origin,
         expectedRPID: this._rpId,
         credential: record,
         requireUserVerification: this._userVerification === "required",
-      });
-    } catch (e: unknown) {
-      // Normalize to Error so `_failStatus` / the error surface sees a
-      // well-typed value even when a third-party store / verifier throws
-      // a non-Error (string, plain object, etc.). Preserves identity
-      // for real Errors.
-      const err = e instanceof Error ? e : new Error(String(e));
-      this._failStatus(err);
-      throw err;
+      }),
+      CREDENTIAL_NOT_RECOGNIZED,
+    );
+    // `undefined <= 5` is false, so a verifier that reports no counter would
+    // pass the clone check below, and storing its answer would switch the check
+    // off for this credential from then on.
+    if (!_isCounter(verified.newCounter)) {
+      return this._fault(new Error("[@csbc-dev/webauthn] the verifier returned an invalid newCounter."));
     }
     // WebAuthn §6.1.1: a signCount that did not increase across assertions
     // signals a cloned authenticator. Treat it as a hard failure — a weaker
@@ -791,24 +812,84 @@ export class WebAuthnCore extends EventTarget {
     if (record.counter !== 0 && verified.newCounter <= record.counter) {
       return this._failVerify("authenticator sign counter did not advance — possible cloned credential.");
     }
-    try {
-      await this._credentialStore.updateCounter(record.credentialId, verified.newCounter);
-    } catch (e: unknown) {
-      // Normalize to Error so `_failStatus` / the error surface sees a
-      // well-typed value even when a third-party store / verifier throws
-      // a non-Error (string, plain object, etc.). Preserves identity
-      // for real Errors.
-      const err = e instanceof Error ? e : new Error(String(e));
-      this._failStatus(err);
-      throw err;
+    // `false`: since the record was read, another assertion has stored a counter
+    // at least as high. A single authenticator cannot do that.
+    const advanced = await this._store(() => this._credentialStore.updateCounter(record.credentialId, verified.newCounter));
+    if (advanced === false) {
+      return this._failVerify("authenticator sign counter did not advance — possible cloned credential.");
     }
     this._setCredentialId(record.credentialId);
     this._setStatus("completed");
     return { ...record, counter: verified.newCounter };
   }
 
-  private _failVerify(message: string): never {
+  /** The `timeout` sent to the browser. A prompt that outlives the challenge
+   *  would end in "challenge expired" after the user has confirmed. */
+  private _promptTimeout(): number {
+    return Math.min(this._timeout, this._challengeTtlMs);
+  }
+
+  /**
+   * Consume the slot of the challenge that this response answers. The challenge
+   * is read from the still unverified client data only to find the slot; the
+   * verifier then compares it with the slot's own value, under the signature.
+   */
+  private async _takeSlot(sessionId: string, clientDataJSON: unknown): Promise<ChallengeSlot> {
+    const client = _readClientData(clientDataJSON);
+    if (!client) {
+      return this._failVerify("credential.response.clientDataJSON is not readable client data.");
+    }
+    const slot = await this._store(() => this._challengeStore.take(_slotKey(sessionId, client.challenge)));
+    if (!slot) {
+      return this._failVerify("no active challenge for this session.");
+    }
+    // WebAuthn L3 §7.1 / §7.2: a ceremony in an iframe of another origin is
+    // accepted only where the relying party expects one.
+    if (client.crossOrigin && !this._allowCrossOrigin) {
+      return this._failVerify("ceremonies in a cross-origin iframe are not accepted.");
+    }
+    return slot;
+  }
+
+  /** Run a store operation. Its failure is the server's, so it is not marked
+   *  `clientVisible`. */
+  private async _store<T>(operation: () => Promise<T>): Promise<T> {
+    try {
+      return await operation();
+    } catch (e: unknown) {
+      return this._fault(e);
+    }
+  }
+
+  /**
+   * Run the verifier. What it throws means "not valid" and is kept as `cause`
+   * behind `refusal`. An error that carries a numeric `.status` is not a
+   * verdict: with it the verifier reports that it could not run, or picks the
+   * answer itself.
+   */
+  private async _runVerifier<T>(operation: () => Promise<T>, refusal: string): Promise<T> {
+    try {
+      return await operation();
+    } catch (e: unknown) {
+      if (typeof (e as { status?: unknown } | null | undefined)?.status === "number") return this._fault(e);
+      return this._failVerify(refusal, e);
+    }
+  }
+
+  /** The server could not decide. Normalized to Error so the error surface is
+   *  well-typed even when a third-party store or verifier throws a string or a
+   *  plain object; the identity of real Errors is preserved. */
+  private _fault(e: unknown): never {
+    const err = e instanceof Error ? e : new Error(String(e));
+    this._failStatus(err);
+    throw err;
+  }
+
+  private _failVerify(message: string, cause?: unknown): never {
     const err = new Error(`[@csbc-dev/webauthn] ${message}`);
+    // What really happened, for the server's own log. It is never sent: the
+    // handler relays the message only, and `toJSON` leaves it out.
+    if (cause !== undefined) (err as any).cause = cause;
     // Mark this error as "safe to surface verbatim to the client". The
     // verify handler's catch examines this flag to decide whether to
     // relay `e.message` or collapse to a generic fallback — exactly the
@@ -861,10 +942,67 @@ class _SerializableError extends Error {
     }
   }
   toJSON(): { name: string; message: string; stack?: string } {
+    // `cause` stays out: it holds what a generic wording hides.
     return {
       name: this.name, message: this.message,
       ...(this.stack ? { stack: this.stack } : {}),
     };
+  }
+}
+
+/** The store key of one challenge. A base64url challenge contains no ":", so the
+ *  last segment is always the challenge, whatever the session id holds. */
+function _slotKey(sessionId: string, challenge: string): string {
+  return `${sessionId}:${challenge}`;
+}
+
+/** The two members of the client data that the Core needs, or `null` when this is
+ *  not client data. Everything else in it is the verifier's business. */
+function _readClientData(clientDataJSON: unknown): { challenge: string; crossOrigin: boolean } | null {
+  if (typeof clientDataJSON !== "string") return null;
+  try {
+    const parsed = JSON.parse(new TextDecoder().decode(decode(clientDataJSON)));
+    if (typeof parsed?.challenge !== "string" || !_BASE64URL_RE.test(parsed.challenge)) return null;
+    return { challenge: parsed.challenge, crossOrigin: parsed.crossOrigin === true };
+  } catch {
+    return null;
+  }
+}
+
+function _isCounter(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value >= 0;
+}
+
+function _oneOf<T extends string>(name: string, value: T, allowed: readonly T[]): T {
+  if (!allowed.includes(value)) {
+    raiseError(`options.${name} must be one of ${allowed.map((v) => `"${v}"`).join(", ")}.`);
+  }
+  return value;
+}
+
+/** `rpId` is a bare domain. With a scheme, a port or a path every ceremony
+ *  fails, in the browser or at verify, far from the mistake. */
+function _checkRpId(rpId: string): void {
+  if (/[/:?#@\s]/.test(rpId)) {
+    raiseError(`options.rpId must be a domain such as "example.com", without scheme, port or path; got "${rpId}".`);
+  }
+}
+
+/**
+ * `origin` is compared, as a string, with what the browser reports, so a
+ * trailing slash, a path or an upper-case host refuses every response. Only web
+ * origins have a canonical form to check against; others, such as
+ * "android:apk-key-hash:…", pass.
+ */
+function _checkOrigin(origin: string): void {
+  let url: URL | null = null;
+  try { url = new URL(origin); } catch { /* reported below */ }
+  // "localhost:3000" parses, as a URL of the scheme "localhost:".
+  if (!url || /^[^:/]+:\d+(?:\/|$)/.test(origin)) {
+    return raiseError(`options.origin must include the scheme, as in "https://example.com"; got "${origin}".`);
+  }
+  if ((url.protocol === "https:" || url.protocol === "http:") && url.origin !== origin) {
+    raiseError(`options.origin must be exactly "${url.origin}", as the browser reports it; got "${origin}".`);
   }
 }
 
